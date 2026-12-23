@@ -1,0 +1,221 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "title",
+    "summary",
+    "questions",
+    "practice",
+    "weaknesses"
+  ],
+  "properties": {
+    "title": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "number",
+          "topic",
+          "status",
+          "student_answer",
+          "correct_answer",
+          "explanation",
+          "diagram",
+          "page",
+          "printed_question",
+          "problem_id"
+        ],
+        "properties": {
+          "number": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "correct",
+              "incorrect",
+              "blank",
+              "unreadable",
+              "unattempted",
+              "already_graded"
+            ]
+          },
+          "student_answer": {
+            "type": "string"
+          },
+          "correct_answer": {
+            "type": "string"
+          },
+          "explanation": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diagram": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "points",
+                "label",
+                "stroke",
+                "fill",
+                "dashed"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "line",
+                    "polyline",
+                    "polygon",
+                    "circle",
+                    "text"
+                  ]
+                },
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "label": {
+                  "type": "string"
+                },
+                "stroke": {
+                  "type": "string"
+                },
+                "fill": {
+                  "type": "string"
+                },
+                "dashed": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "page": {
+            "type": "string"
+          },
+          "printed_question": {
+            "type": "string"
+          },
+          "problem_id": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "practice": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "topic",
+          "question",
+          "answer",
+          "diagram",
+          "source_numbers"
+        ],
+        "properties": {
+          "topic": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "diagram": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "points",
+                "label",
+                "stroke",
+                "fill",
+                "dashed"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "line",
+                    "polyline",
+                    "polygon",
+                    "circle",
+                    "text"
+                  ]
+                },
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "label": {
+                  "type": "string"
+                },
+                "stroke": {
+                  "type": "string"
+                },
+                "fill": {
+                  "type": "string"
+                },
+                "dashed": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "source_numbers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "weaknesses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "description",
+          "source_numbers"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "source_numbers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

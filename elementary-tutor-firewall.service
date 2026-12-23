@@ -1,0 +1,16 @@
+[Unit]
+Description=Elementary tutor TCP port 8765 firewall
+DefaultDependencies=no
+Wants=network-pre.target
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/elementary-tutor-firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/elementary-tutor-firewall.nft
+
+[Install]
+WantedBy=sysinit.target

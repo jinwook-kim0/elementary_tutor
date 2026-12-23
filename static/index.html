@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f8f4">
+<title>오늘의 수학</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><a class="brand" href="#home"><span class="brand-icon" aria-hidden="true">✳</span> 오늘의 수학</a><span id="date" class="date"></span></header>
+<main id="app" aria-live="polite"><section class="card waiting"><div class="spinner"></div><h2>학습 기록을 불러오는 중이에요</h2><p class="muted">잠시 기다려 주세요.</p></section></main>
+<template id="upload-template">
+<form id="upload-form">
+  <div class="dropzone">
+    <input id="camera-photo" class="photo-picker" type="file" accept="image/*" capture="environment">
+    <label for="camera-photo"><span class="camera" aria-hidden="true">▣</span><strong id="camera-label">문제집 사진 찍기</strong><span>한 장씩 찍어서 여러 장 모을 수 있어요</span></label>
+  </div>
+  <div class="album-picker">
+    <input id="photos" class="photo-picker" type="file" accept="image/*" multiple>
+    <label for="photos" class="secondary">앨범에서 사진 추가</label>
+  </div>
+  <div id="previews" class="previews"></div>
+  <label class="last-question" for="last-question">마지막으로 푼 문제 <span>(선택)</span></label>
+  <input class="text-input" id="last-question" maxlength="100" placeholder="예: 3-2">
+  <button id="submit" class="primary" type="submit" disabled>채점 시작하기 <span>→</span></button>
+  <p id="upload-status" class="muted" role="status"></p>
+</form>
+</template>
+</body>
+</html>

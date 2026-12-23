@@ -1,0 +1,19 @@
+# Dedicated rules for the tutor's TCP port. Replacing this table is atomic.
+add table inet elementary_tutor_guard
+delete table inet elementary_tutor_guard
+
+table inet elementary_tutor_guard {
+    chain input {
+        type filter hook input priority -150; policy accept;
+        tcp dport 8765 ip saddr 192.168.0.0/24 ip daddr 192.168.0.0/24 counter accept
+        tcp dport 8765 counter drop
+    }
+
+    # Also check connections originating on the host, before source NAT.
+    # This only affects traffic addressed to a local service on port 8765.
+    chain output {
+        type filter hook output priority -150; policy accept;
+        fib daddr type local tcp dport 8765 ip saddr 192.168.0.0/24 ip daddr 192.168.0.0/24 counter accept
+        fib daddr type local tcp dport 8765 counter drop
+    }
+}
