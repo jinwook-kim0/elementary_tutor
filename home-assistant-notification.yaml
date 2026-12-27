@@ -1,0 +1,31 @@
+# Replace the student ID in the topic and the two phone actions before importing.
+- id: elementary_tutor_graded_notification
+  alias: 학습 앱 채점 완료 알림
+  triggers:
+    - trigger: mqtt
+      topic: elementary_tutor/student_id/graded
+      qos: 1
+  conditions:
+    - condition: template
+      value_template: "{{ trigger.payload_json is defined and trigger.payload_json is mapping }}"
+  actions:
+    - variables:
+        result: "{{ trigger.payload_json }}"
+    - parallel:
+        - action: notify.mobile_app_parent_one
+          continue_on_error: true
+          data:
+            title: "{{ result.title }}"
+            message: "{{ result.correct }}/{{ result.total }} 정답 · {{ result.comment }}"
+            data:
+              url: "{{ result.url }}"
+              tag: "{{ result.id }}"
+        - action: notify.mobile_app_parent_two
+          continue_on_error: true
+          data:
+            title: "{{ result.title }}"
+            message: "{{ result.correct }}/{{ result.total }} 정답 · {{ result.comment }}"
+            data:
+              url: "{{ result.url }}"
+              tag: "{{ result.id }}"
+  mode: queued

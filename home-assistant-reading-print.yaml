@@ -1,0 +1,18 @@
+- id: elementary_tutor_seoyoon_reading_print
+  alias: 서윤이 읽기 학습지 아침 인쇄
+  triggers:
+    - trigger: time
+      at: '09:00:00'
+  conditions:
+    - condition: time
+      weekday: [mon, tue, wed, thu, fri]
+  actions:
+    - action: shell_command.elementary_tutor_reading_print
+      response_variable: reading_print
+    - if:
+        - condition: template
+          value_template: '{{ reading_print.returncode != 0 }}'
+      then:
+        - stop: 읽기 학습지 인쇄 요청을 보내지 못했어요.
+          error: true
+  mode: single

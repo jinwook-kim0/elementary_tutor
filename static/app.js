@@ -36,10 +36,18 @@ const MAX_PHOTOS = 50;
 const statuses = {pending:'채점 대기', working:'채점 중', done:'채점 완료', error:'채점 오류'};
 const path = location.pathname.replace(/\/+$/, '');
 const recordsView = path.startsWith('/result/');
+const readingView = document.body.hasAttribute('data-reading');
+const landingView = document.body.hasAttribute('data-landing');
 const base = recordsView ? path.slice('/result'.length) : path;
-const storageKey = `tutor:${base || '/'}:`;
-const learner = base.slice(1);
-if (learner) { document.title = `${recordsView?'학습 기록':'오늘의 수학'} · ${learner}`; }
+const learner = base.split('/')[1];
+const korean = base.split('/')[2] === 'korean';
+const subject = korean ? 'korean' : 'math';
+const subjectLabel = korean ? '국어' : '수학';
+const workbookText = korean ? esc : math;
+const storageKey = korean ? `tutor:/${learner}/korean:` : `tutor:/${learner || ''}:`;
+const parentView = recordsView;
+let learnerName = learner || '학생';
+if (learner && !readingView && !landingView) { document.title = `${recordsView ? subjectLabel + ' 학습 기록' : '오늘의 ' + subjectLabel} · ${learner}`; }
 let renderedStatus = '';
 let renderedResult = '';
 let detailRequest = 0;
@@ -56,11 +64,11 @@ function schedule(callback, version, delay = 5000) {
   clearTimeout(timer);
   timer = setTimeout(callback, delay);
 }
-async function api(url, options) {
+async function api(url, options, requestBase = base) {
   const controller = new AbortController();
   const timeout = !options ? setTimeout(() => controller.abort(), 10000) : null;
   try {
-    const requestUrl = !options ? `${base}${url}${url.includes('?')?'&':'?'}_=${Date.now()}` : base + url;
+    const requestUrl = !options ? `${requestBase}${url}${url.includes('?')?'&':'?'}_=${Date.now()}` : requestBase + url;
     const response = await fetch(requestUrl, {...options, signal:controller.signal, cache:'no-store'});
     const result = await response.json();
     if (!response.ok) {
@@ -74,6 +82,8 @@ async function api(url, options) {
 function releasePreviews() { previewUrls.forEach(URL.revokeObjectURL); previewUrls = []; }
 function setupUpload(parent = '') {
   const container = document.querySelector('#upload-section');
+  const readingUpload = container.dataset.readingUpload;
+  const maxPhotos = readingUpload ? 4 : MAX_PHOTOS;
   container.appendChild(document.querySelector('#upload-template').content.cloneNode(true));
   const pickers = [document.querySelector('#camera-photo'), document.querySelector('#photos')];
   const cameraLabel = document.querySelector('#camera-label');
@@ -81,15 +91,20 @@ function setupUpload(parent = '') {
   const button = document.querySelector('#submit');
   const status = document.querySelector('#upload-status');
   const previews = document.querySelector('#previews');
+  const lastQuestion = form.querySelector('#last-question');
+  if (readingUpload) {
+    form.querySelector('[for="last-question"]').remove();
+    lastQuestion.remove();
+  }
   const selected = [];
   const version = routeVersion;
   let busy = false;
   let uploadId = '';
   function refreshControls() {
-    for (const picker of pickers) picker.disabled = busy || selected.length >= MAX_PHOTOS;
+    for (const picker of pickers) picker.disabled = busy || selected.length >= maxPhotos;
     button.disabled = busy || selected.length === 0;
     button.firstChild.textContent = selected.length ? `사진 ${selected.length}장 채점 시작하기 ` : '채점 시작하기 ';
-    cameraLabel.textContent = selected.length ? '사진 더 찍기' : '문제집 사진 찍기';
+    cameraLabel.textContent = selected.length ? '사진 더 찍기' : readingUpload ? '학습지 사진 찍기' : '문제집 사진 찍기';
     for (const remove of previews.querySelectorAll('button')) remove.disabled = busy;
   }
   function renderPreviews() {
@@ -115,7 +130,7 @@ function setupUpload(parent = '') {
         previewUrls = previewUrls.filter(url => url !== item.url);
         uploadId = '';
         status.classList.remove('error');
-        status.textContent = selected.length ? `사진 ${selected.length}/${MAX_PHOTOS}장 준비됨` : '';
+        status.textContent = selected.length ? `사진 ${selected.length}/${maxPhotos}장 준비됨` : '';
         renderPreviews();
       });
       tile.append(image, number, remove);
@@ -129,7 +144,7 @@ function setupUpload(parent = '') {
     // separate array and clear the picker so subsequent captures append to it.
     picker.value = '';
     if (!files.length || busy) return;
-    const remaining = MAX_PHOTOS - selected.length;
+    const remaining = maxPhotos - selected.length;
     const additions = files.slice(0, remaining);
     busy = true;
     status.classList.remove('error');
@@ -145,7 +160,7 @@ function setupUpload(parent = '') {
         uploadId = '';
         renderPreviews();
       }
-      status.textContent = files.length > remaining ? `사진 ${selected.length}/${MAX_PHOTOS}장 · 최대 ${MAX_PHOTOS}장까지 추가했어요.` : `사진 ${selected.length}/${MAX_PHOTOS}장 준비됨`;
+      status.textContent = files.length > remaining ? `사진 ${selected.length}/${maxPhotos}장 · 최대 ${maxPhotos}장까지 추가했어요.` : `사진 ${selected.length}/${maxPhotos}장 준비됨`;
     } catch (_) {
       if (version !== routeVersion) return;
       status.textContent = '일부 사진을 추가하지 못했어요. 다시 선택해 주세요.';
@@ -157,6 +172,7 @@ function setupUpload(parent = '') {
       }
     }
   }
+  refreshControls();
   for (const picker of pickers) picker.addEventListener('change', () => addPhotos(picker));
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -166,25 +182,37 @@ function setupUpload(parent = '') {
     refreshControls();
     try {
       const body = new FormData();
-      body.append('parent', parent);
-      body.append('last_question', document.querySelector('#last-question').value.trim());
-      uploadId ||= `${Date.now()}-${Array.from(crypto.getRandomValues(new Uint32Array(3))).join('-')}`;
-      body.append('upload_id', uploadId);
       for (const item of selected) {
         body.append('photos', item.blob, item.name);
       }
       status.textContent = '사진을 보내고 있어요…';
+      if (readingUpload) {
+        const response = await fetch(readingUpload, {method:'POST', body, cache:'no-store'});
+        if (!response.ok) {
+          const error = new Error((await response.json()).error || '사진을 보내지 못했어요.');
+          error.status = response.status;
+          throw error;
+        }
+        location.assign(response.url);
+        return;
+      }
+      body.append('parent', parent);
+      body.append('last_question', lastQuestion.value.trim());
+      uploadId ||= `${Date.now()}-${Array.from(crypto.getRandomValues(new Uint32Array(3))).join('-')}`;
+      body.append('upload_id', uploadId);
       remember('upload', uploadId);
       const job = await api('/api/upload', {method:'POST',body});
       remember('upload', '');
       location.hash = `job/${job.id}`;
     } catch (error) {
-      try {
-        const recovery = await api(`/api/upload-status/${uploadId}`);
-        if (recovery.job) {
-          remember('upload', ''); location.hash = `job/${recovery.job.id}`; return;
-        }
-      } catch (_) {}
+      if (!readingUpload) {
+        try {
+          const recovery = await api(`/api/upload-status/${uploadId}`);
+          if (recovery.job) {
+            remember('upload', ''); location.hash = `job/${recovery.job.id}`; return;
+          }
+        } catch (_) {}
+      }
       status.textContent = error.status ? error.message : '서버 연결을 확인한 뒤 다시 눌러 주세요. 이미 저장된 사진은 중복 제출되지 않아요.';
       status.classList.add('error');
       busy = false;
@@ -192,6 +220,7 @@ function setupUpload(parent = '') {
     }
   });
 }
+
 async function preparePhoto(file) {
   const url = URL.createObjectURL(file);
   try {
@@ -220,7 +249,7 @@ async function preparePhoto(file) {
   } finally { URL.revokeObjectURL(url); }
 }
 async function home(version) {
-  app.innerHTML = `<section class="hero"><h1>오늘도 한 걸음!</h1>${learner?`<p class="learner-name">${esc(learner)}의 학습 기록</p>`:''}<p>푼 문제를 사진으로 올리고, 어려웠던 문제를 함께 복습해요.</p></section><section class="card" id="upload-section"></section><div class="section-heading"><h2>학습 기록</h2><a class="records-link" href="/result/${esc(learner || 'tflight')}">전체 기록 →</a></div><section class="card" id="history"><p class="muted">기록을 불러오는 중…</p></section>`;
+  app.innerHTML = `<a class="back" href="/${esc(learner || 'tflight')}">← 과목 선택</a><section class="hero"><h1>오늘도 한 걸음!</h1>${learner?`<p class="learner-name">${esc(learner)}의 학습 기록</p>`:''}<p>${korean ? '푼 문제와 지문·보기가 있는 페이지를 순서대로 올려요.' : '푼 문제를 사진으로 올리고, 어려웠던 문제를 함께 복습해요.'}</p></section><section class="card" id="upload-section"></section><div class="section-heading"><h2>학습 기록</h2><a class="records-link" href="/result/${esc(learner || 'tflight')}/${subject}">전체 기록 →</a></div><section class="card" id="history"><p class="muted">기록을 불러오는 중…</p></section>`;
   setupUpload();
   await refreshHistory(version);
 }
@@ -240,14 +269,211 @@ async function refreshHistory(version) {
   }
   schedule(()=>refreshHistory(version),version,8000);
 }
-const photoList = job => `<section class="card"><h3>올린 사진 ${job.photos.length}장</h3><div class="photos-list">${job.photos.map((name,index)=>`<a href="${base}/photo/${esc(job.id)}/${esc(name)}" target="_blank" rel="noopener"><img loading="lazy" class="detail-photo" src="${base}/thumb/${esc(job.id)}/${esc(name)}" alt="학습 사진 ${index+1}"></a>`).join('')}</div></section>`;
-function question(q) {
+const photoList = job => `<section class="card"><h3>올린 사진 ${job.photos.length}장</h3><div class="photos-list">${job.photos.map((name,index)=>`<a data-photo-index="${index}" href="${base}/photo/${esc(job.id)}/${esc(name)}" target="_blank" rel="noopener"><img loading="lazy" class="detail-photo" src="${base}/thumb/${esc(job.id)}/${esc(name)}" alt="학습 사진 ${index+1}"></a>`).join('')}</div></section>`;
+
+function bindPhotos(job) {
+  for (const link of app.querySelectorAll('[data-photo-index]')) {
+    link.addEventListener('click', event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (typeof HTMLDialogElement === 'undefined') return;
+      event.preventDefault();
+      openPhotos(job, Number(link.dataset.photoIndex));
+    });
+  }
+}
+
+function openPhotos(job, index) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'photo-viewer';
+  dialog.setAttribute('aria-label', '올린 사진 보기');
+  dialog.innerHTML = '<div class="photo-viewer-bar"><button type="button" data-close>닫기</button><span aria-live="polite"></span><a target="_blank" rel="noopener">원본 열기</a></div><div class="photo-stage"><img draggable="false"></div><div class="photo-viewer-bar"><button type="button" data-prev>← 이전 사진</button><button type="button" data-next>다음 사진 →</button></div>';
+  const stage = dialog.querySelector('.photo-stage');
+  const image = stage.querySelector('img');
+  const original = dialog.querySelector('a');
+  const prev = dialog.querySelector('[data-prev]');
+  const next = dialog.querySelector('[data-next]');
+  const pointers = new Map();
+  let scale = 1, x = 0, y = 0, start = null, pinched = false;
+
+  function transform() {
+    const limitX = Math.max(0, (image.offsetWidth*scale-stage.clientWidth)/2);
+    const limitY = Math.max(0, (image.offsetHeight*scale-stage.clientHeight)/2);
+    x = Math.max(-limitX, Math.min(limitX, x));
+    y = Math.max(-limitY, Math.min(limitY, y));
+    image.style.transform = `translate(${x}px,${y}px) scale(${scale})`;
+  }
+  function show() {
+    scale = 1; x = 0; y = 0;
+    transform();
+    original.href = `${base}/photo/${job.id}/${job.photos[index]}`;
+    image.src = original.href;
+    image.alt = `학습 사진 ${index+1}`;
+    dialog.querySelector('span').textContent = `${index+1} / ${job.photos.length}`;
+    prev.disabled = index === 0;
+    next.disabled = index === job.photos.length-1;
+  }
+  function movePage(step) {
+    const target = index+step;
+    if (target < 0 || target >= job.photos.length) return;
+    index = target;
+    show();
+  }
+  function midpoint(points) {
+    const [a,b] = points;
+    return {x:(a.x+b.x)/2,y:(a.y+b.y)/2,gap:Math.max(1,Math.hypot(a.x-b.x,a.y-b.y))};
+  }
+  stage.addEventListener('pointerdown', event => {
+    if (pointers.size >= 2 || event.button > 0) return;
+    if (!pointers.size) {
+      start = {x:event.clientX,y:event.clientY};
+      pinched = scale > 1;
+    }
+    pointers.set(event.pointerId,{x:event.clientX,y:event.clientY});
+    if (pointers.size === 2) pinched = true;
+    stage.setPointerCapture(event.pointerId);
+  });
+  stage.addEventListener('pointermove', event => {
+    const previous = pointers.get(event.pointerId);
+    if (!previous) return;
+    const before = [...pointers.values()];
+    const point = {x:event.clientX,y:event.clientY};
+    pointers.set(event.pointerId,point);
+    if (pointers.size === 2) {
+      const a = midpoint(before);
+      const b = midpoint([...pointers.values()]);
+      const bounds = stage.getBoundingClientRect();
+      const factor = Math.max(1,Math.min(5,scale*b.gap/a.gap))/scale;
+      x = b.x-bounds.left-bounds.width/2-(a.x-bounds.left-bounds.width/2-x)*factor;
+      y = b.y-bounds.top-bounds.height/2-(a.y-bounds.top-bounds.height/2-y)*factor;
+      scale *= factor;
+    } else if (scale > 1) {
+      x += point.x-previous.x;
+      y += point.y-previous.y;
+    }
+    transform();
+  });
+  function finish(event) {
+    if (!pointers.delete(event.pointerId) || pointers.size || !start) return;
+    if (!pinched && event.type === 'pointerup') {
+      const dx = event.clientX-start.x, dy = event.clientY-start.y;
+      if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy)) movePage(dx < 0 ? 1 : -1);
+    }
+    start = null;
+  }
+  stage.addEventListener('pointerup',finish);
+  stage.addEventListener('pointercancel',finish);
+  image.addEventListener('load',transform);
+  prev.addEventListener('click',()=>movePage(-1));
+  next.addEventListener('click',()=>movePage(1));
+  dialog.querySelector('[data-close]').addEventListener('click',()=>dialog.close());
+  dialog.addEventListener('keydown',event=>{
+    if (event.key === 'ArrowLeft') movePage(-1);
+    if (event.key === 'ArrowRight') movePage(1);
+  });
+  dialog.addEventListener('close',()=>dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  show();
+}
+
+function discussionPanel(scope, label, speaker, prompt) {
+  const placeholder = prompt || (speaker === 'parent' ? '어떤 유형에서 자주 막혔을까?' : '왜 이렇게 풀어야 해? 내 풀이도 맞는 것 같은데…');
+  return `<details class="discussion" data-discussion="${scope}"><summary>${label}</summary><div class="discussion-messages" aria-live="polite"></div>${speaker?`<form><textarea maxlength="1000" rows="2" required aria-label="학습에 대한 질문" placeholder="${placeholder}"></textarea><button type="submit">보내기</button></form>`:''}<p class="muted discussion-status" role="status"></p></details>`;
+}
+
+function question(q, index, hasDiscussion) {
   const label = {incorrect:'다시 풀어 봐요',blank:'함께 풀어 봐요',unreadable:'확인 필요'}[q.status] || '정답';
   const page = q.page ? (/^\d+$/.test(q.page) ? `${q.page}쪽` : q.page) : '';
-  const problem = q.printed_question ? `<div class="problem-text"><h4>문제</h4><p>${math(q.printed_question)}</p></div>` : '';
-  return `<article class="card"><div class="question-title"><div><h3>${esc(q.number)}번</h3><p class="topic">${page?`${esc(page)} · `:''}${esc(q.topic)}</p></div><span class="badge ${q.status==='unreadable'?'neutral':'warn'}">${label}</span></div>${problem}<div class="answers"><div class="answer ${q.status==='incorrect'?'wrong':''}"><small>내 답</small><strong>${math(q.student_answer || '—')}</strong></div><div class="answer good"><small>정답</small><strong>${math(q.correct_answer || '—')}</strong></div></div>${diagram(q.diagram)}<h3>같이 살펴볼까요?</h3><ol class="steps">${q.explanation.map(step=>`<li>${math(step)}</li>`).join('')}</ol></article>`;
+  const problem = q.printed_question ? `<div class="problem-text"><h4>문제</h4><p>${workbookText(q.printed_question)}</p></div>` : '';
+  const discussion = !recordsView || hasDiscussion
+    ? discussionPanel(index, recordsView ? '대화 기록' : '이 문제 물어보기', recordsView ? null : 'student') : '';
+  return `<article class="card"><div class="question-title"><div><h3>${esc(q.number)}번</h3><p class="topic">${page?`${esc(page)} · `:''}${esc(q.topic)}</p></div><span class="badge ${q.status==='unreadable'?'neutral':q.status==='correct'?'':'warn'}">${label}</span></div>${problem}<div class="answers"><div class="answer ${q.status==='incorrect'?'wrong':''}"><small>내 답</small><strong>${workbookText(q.student_answer || '—')}</strong></div><div class="answer good"><small>정답</small><strong>${workbookText(q.correct_answer || '—')}</strong></div></div>${diagram(q.diagram)}${q.explanation.length?`<h3>같이 살펴볼까요?</h3><ol class="steps">${q.explanation.map(step=>`<li>${workbookText(step)}</li>`).join('')}</ol>`:''}${discussion}</article>`;
+}
+
+function bindDiscussions(jobId) {
+  for (const panel of app.querySelectorAll('[data-discussion]')) {
+    const scope = panel.dataset.discussion;
+    const readingUrl = panel.dataset.readingUrl;
+    const url = readingUrl || (scope === 'overall' ? '/api/discussion/overall' : `/api/discussion/${jobId}/${scope}`);
+    const request = options => api(url, options, readingUrl ? '' : base);
+    const renderText = readingUrl ? esc : math;
+    const name = panel.dataset.readingLearner || learnerName;
+    const log = panel.querySelector('.discussion-messages');
+    const form = panel.querySelector('form');
+    const input = form?.querySelector('textarea');
+    const send = form?.querySelector('button');
+    const status = panel.querySelector('.discussion-status');
+    let timer, busy = false, revision = 0, draft;
+    function show(turns) {
+      log.innerHTML = turns.map(turn => `<p class="chat-user"><strong>${turn.speaker==='parent'?'parent':esc(name)} &gt;</strong> ${renderText(turn.text)}</p>${turn.reply?`<p class="chat-reply"><strong>Codex &gt;</strong> ${renderText(turn.reply)}</p>`:''}`).join('');
+      if (!form) {
+        const latest = turns[turns.length - 1];
+        const pending = latest && ['pending','working'].includes(latest.status);
+        status.textContent = !turns.length ? '아직 기록된 대화가 없어요.' : pending ? '아직 답변을 준비하고 있어요.' : latest.status === 'error' ? (latest.error || '마지막 질문에 대한 답변이 저장되지 않았어요.') : '';
+        if (pending) timer = setTimeout(refresh, 2500);
+        return;
+      }
+      const latest = turns[turns.length - 1];
+      const pending = latest && ['pending','working'].includes(latest.status);
+      send.disabled = Boolean(pending);
+      status.textContent = pending ? '답변을 준비하고 있어요…' : (latest?.error || '');
+      if (latest?.status === 'error') {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'refresh-link';
+        retry.textContent = '답변 다시 요청';
+        retry.addEventListener('click', () => submit({...latest, retry:true}, false));
+        log.append(retry);
+      }
+      if (pending) timer = setTimeout(refresh, 2500);
+    }
+    async function refresh() {
+      clearTimeout(timer);
+      if (!panel.open || !panel.isConnected || busy) return;
+      const requestRevision = ++revision;
+      try {
+        const {turns} = await request();
+        if (requestRevision === revision && panel.open && panel.isConnected) show(turns);
+      } catch (_) {
+        if (requestRevision !== revision || !panel.open || !panel.isConnected) return;
+        status.textContent = '대화를 다시 불러오는 중이에요.';
+        timer = setTimeout(refresh, 4000);
+      }
+    }
+    async function submit(payload, clearInput) {
+      if (busy) return;
+      busy = true;
+      ++revision;
+      clearTimeout(timer);
+      send.disabled = true;
+      status.textContent = '질문을 보내고 있어요…';
+      try {
+        const {turns} = await request({method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+        if (clearInput && input.value.trim() === payload.text) input.value = '';
+        if (clearInput) draft = undefined;
+        if (panel.isConnected) show(turns);
+      } catch (error) {
+        status.textContent = error.status ? error.message : '연결이 끊겼어요. 다시 보내 주세요.';
+        send.disabled = false;
+      } finally {
+        busy = false;
+      }
+    }
+    panel.addEventListener('toggle', refresh);
+    form?.addEventListener('submit', event => {
+      event.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      if (draft?.text !== text) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        draft = {text, id:Array.from(bytes, value => value.toString(16).padStart(2,'0')).join('')};
+      }
+      submit(draft, true);
+    });
+  }
 }
 function renderPrint(job, version) {
+  if (recordsView) return;
   const container = document.querySelector('#print-state');
   if (!container || version !== routeVersion) return;
   const state = job.print || {};
@@ -304,8 +530,11 @@ async function detail(id, version) {
     schedule(()=>detail(id,version),version);
   }
 }
+function backLink() {
+  return recordsView ? `<a class="back" href="${esc(path)}">← 학습 기록</a>` : '<a class="back" href="#home">← 학습 홈</a>';
+}
 function detailNavigation() {
-  return '<div class="detail-nav"><a class="back" href="#home">← 학습 홈</a><button id="refresh-detail" type="button" class="refresh-link">↻ 결과 새로고침</button></div>';
+  return `<div class="detail-nav">${backLink()}<button id="refresh-detail" type="button" class="refresh-link">↻ 결과 새로고침</button></div>`;
 }
 function bindDetailRefresh(id,version) {
   const button = document.querySelector('#refresh-detail');
@@ -325,13 +554,15 @@ function bindDetailRefresh(id,version) {
   });
 }
 function renderDetail(job,id,version) {
+  learnerName = job.display_name || learnerName;
   const back = detailNavigation();
   if(job.status !== 'done') {
     if (renderedStatus !== job.status) {
-      app.innerHTML = `${back}<section class="card waiting">${job.status==='error'?'':'<div class="spinner"></div>'}<h2>${job.status==='error'?'채점을 완료하지 못했어요':job.status==='pending'?'사진을 잘 받았어요!':'열심히 채점하고 있어요'}</h2><p id="wait-message" class="muted">${job.status==='error'?esc(job.error):'사진은 저장됐어요. 화면을 닫고 나중에 다시 열어도 채점은 계속 진행돼요.'}</p>${job.status==='error'?'<button id="retry" class="primary">채점 다시 시도</button>':'<p id="batch-progress" class="muted wait-detail"></p>'}</section>${photoList(job)}`;
+      app.innerHTML = `${back}<section class="card waiting">${job.status==='error'?'':'<div class="spinner"></div>'}<h2>${job.status==='error'?'채점을 완료하지 못했어요':job.status==='pending'?'사진을 잘 받았어요!':'열심히 채점하고 있어요'}</h2><p id="wait-message" class="muted">${job.status==='error'?esc(job.error):'사진은 저장됐어요. 화면을 닫고 나중에 다시 열어도 채점은 계속 진행돼요.'}</p>${job.status==='error'?(recordsView?'':'<button id="retry" class="primary">채점 다시 시도</button>'):'<p id="batch-progress" class="muted wait-detail"></p>'}</section>${photoList(job)}`;
       renderedStatus = job.status;
       bindDetailRefresh(id,version);
-      if (job.status === 'error') {
+      bindPhotos(job);
+      if (job.status === 'error' && !recordsView) {
         document.querySelector('#retry').addEventListener('click',async event=>{
           event.currentTarget.disabled = true;
           try { await api(`/api/retry/${id}`,{method:'POST'}); renderedStatus = ''; await detail(id,version); }
@@ -346,7 +577,7 @@ function renderDetail(job,id,version) {
     schedule(()=>detail(id,version),version,job.status==='error'?8000:5000);
     return;
   }
-  const snapshot = JSON.stringify([job.result,job.review]);
+  const snapshot = JSON.stringify([job.result,job.review,recordsView ? job.discussion_indices : null]);
   if (renderedStatus==='done' && renderedResult===snapshot) {
     const refresh = document.querySelector('#refresh-detail');
     if (refresh) refresh.textContent = '↻ 결과 새로고침';
@@ -354,6 +585,11 @@ function renderDetail(job,id,version) {
     return;
   }
   const result = job.result;
+  const discussions = new Set(job.discussion_indices || []);
+  const renderQuestion = q => {
+    const index = result.questions.indexOf(q);
+    return question(q,index,discussions.has(index));
+  };
   const correct = result.questions.filter(q=>q.status==='correct');
   const readable = result.questions.filter(q=>q.status==='correct' || q.status==='incorrect').length;
   const blanks = result.questions.filter(q=>q.status==='blank').length;
@@ -361,32 +597,42 @@ function renderDetail(job,id,version) {
   const duplicates = result.questions.filter(q=>q.status==='already_graded').length;
   const mistakes = result.questions.filter(q=>!['correct','unattempted','already_graded'].includes(q.status));
   const unreadable = result.questions.filter(q=>q.status==='unreadable').length;
-  app.innerHTML = `${back}<div class="hero"><h1>${esc(result.title)}</h1><p>${job.parent?'복습 결과':'오늘의 채점 결과'}</p></div><section class="score"><strong>${correct.length}<span style="font-size:24px"> / ${readable}</span></strong><p>정답 · ${esc(result.summary)}</p>${blanks?`<p>중간에 건너뛴 문제 ${blanks}개</p>`:''}${duplicates?`<p>이전에 채점한 문제 ${duplicates}개 · 제외</p>`:''}${unattempted?`<p>시간 내 풀지 않은 문제 ${unattempted}개 · 채점 제외</p>`:''}${unreadable?`<p>읽기 어려운 문제 ${unreadable}개</p>`:''}<div class="bar"><i style="width:${readable?correct.length/readable*100:0}%"></i></div></section>${mistakes.length?`<div class="section-heading"><h2>${mistakes.some(q=>q.status==='incorrect')?'오답과 해설':'풀이와 해설'}</h2></div>`+mistakes.map(question).join(''):''}${correct.length?`<section class="card"><h3>잘 맞힌 문제</h3><div class="correct-list" style="margin-top:10px">${correct.map(q=>`<span>✓ ${esc(q.number)}번</span>`).join('')}</div></section>`:''}${result.weaknesses.length?`<section class="card"><h3>다음에 다시 확인해요</h3><ul class="steps">${result.weaknesses.map(w=>`<li>${math(typeof w==='string'?w:w.description)}</li>`).join('')}</ul></section>`:''}`;
-  if(job.parent) {
+  app.innerHTML = `${back}<div class="hero"><h1>${esc(result.title)}</h1><p>${job.parent?'복습 결과':'오늘의 채점 결과'}</p></div><section class="score"><strong>${correct.length}<span style="font-size:24px"> / ${readable}</span></strong><p>정답 · ${esc(result.summary)}</p>${blanks?`<p>중간에 건너뛴 문제 ${blanks}개</p>`:''}${duplicates?`<p>이전에 채점한 문제 ${duplicates}개 · 제외</p>`:''}${unattempted?`<p>시간 내 풀지 않은 문제 ${unattempted}개 · 채점 제외</p>`:''}${unreadable?`<p>읽기 어려운 문제 ${unreadable}개</p>`:''}<div class="bar"><i style="width:${readable?correct.length/readable*100:0}%"></i></div></section>${mistakes.length?`<div class="section-heading"><h2>${mistakes.some(q=>q.status==='incorrect')?'오답과 해설':'풀이와 해설'}</h2></div>`+mistakes.map(renderQuestion).join(''):''}${correct.length?`<details class="correct-questions"><summary>맞힌 문제 ${correct.length}개 보기</summary>${correct.map(renderQuestion).join('')}</details>`:''}${result.weaknesses.length?`<section class="card"><h3>다음에 다시 확인해요</h3><ul class="steps">${result.weaknesses.map(w=>`<li>${workbookText(typeof w==='string'?w:w.description)}</li>`).join('')}</ul></section>`:''}`;
+  if (recordsView) {
+    if (parentView) app.innerHTML += `<section class="card parent-discussion">${discussionPanel('session', '이번 학습에 대해 묻기', 'parent')}</section>`;
+    if (result.practice.length) {
+      app.innerHTML += `<section class="card practice-card"><h2>복습 문제 ${result.practice.length}개</h2><a class="secondary" href="${base}/pdf/${esc(job.id)}" target="_blank" rel="noopener">복습 문제 PDF 보기 ↗</a>${job.review?`<a class="secondary" href="#job/${esc(job.review)}">복습 결과 보기</a>`:''}</section>`;
+    }
+  } else if(job.parent) {
     app.innerHTML += '<section class="card complete"><h2>오늘의 학습 완료 🎉</h2><p>수고했어요! 어려운 개념은 다음 학습에서 이어가요.</p><a class="secondary" href="#home">홈으로 돌아가기</a></section>';
   } else if(result.practice.length) {
-    app.innerHTML += `<section class="card practice-card"><h2>복습 문제 ${result.practice.length}개</h2><p>문제지를 풀고 사진을 올려요.</p><a class="primary" href="${base}/pdf/${esc(job.id)}" target="_blank" rel="noopener">복습 문제 PDF 열기 ↗</a><div id="print-state" style="margin-top:12px"></div>${job.review?`<a class="secondary" href="#job/${esc(job.review)}">복습 결과 보기</a>`:'<div id="upload-section" style="margin-top:18px"></div>'}</section>`;
+    const carried = Object.keys(job.practice_carryover || {}).length;
+    app.innerHTML += `<section class="card practice-card"><h2>복습 문제 ${result.practice.length}개</h2><p>${carried?`지난 복습 오답 ${carried}문제 · 이번 문제집 ${result.practice.length-carried}문제`:"문제지를 풀고 사진을 올려요."}</p><a class="primary" href="${base}/pdf/${esc(job.id)}" target="_blank" rel="noopener">복습 문제 PDF 열기 ↗</a><div id="print-state" style="margin-top:12px"></div>${job.review?`<a class="secondary" href="#job/${esc(job.review)}">복습 결과 보기</a>`:'<div id="upload-section" style="margin-top:18px"></div>'}</section>`;
   } else {
     app.innerHTML += '<section class="card complete"><h2>오늘의 학습 완료 🎉</h2><a class="secondary" href="#home">홈으로 돌아가기</a></section>';
   }
   app.innerHTML += photoList(job);
-  if(document.querySelector('#upload-section')) setupUpload(job.id);
+  if(!recordsView && document.querySelector('#upload-section')) setupUpload(job.id);
   if(result.practice.length) renderPrint(job,version);
   bindDetailRefresh(id,version);
+  bindPhotos(job);
+  bindDiscussions(job.id);
   renderedResult = snapshot;
   renderedStatus = 'done';
 }
-function showError(error) {app.innerHTML = `<section class="card"><h2>잠시만요</h2><p class="error">${esc(error.message)}</p><a class="secondary" href="#home">홈으로 돌아가기</a></section>`;}
+function showError(error) {app.innerHTML = `<section class="card"><h2>잠시만요</h2><p class="error">${esc(error.message)}</p>${backLink()}</section>`;}
 function route() {
   clearTimeout(timer); releasePreviews(); const version = ++routeVersion;
   renderedStatus = ''; renderedResult = '';
   const hash = location.hash.slice(1);
-  remember('route', hash || 'home');
+  ++recordsRequest;
+  if (!recordsView) remember('route', hash || 'home');
   if (hash.startsWith('job/')) {
     app.innerHTML = `${detailNavigation()}<section class="card waiting"><div class="spinner"></div><h2>학습 기록을 확인하고 있어요</h2><p id="wait-message" class="muted">연결되면 자동으로 결과를 표시해요.</p></section>`;
     bindDetailRefresh(hash.slice(4),version);
     detail(hash.slice(4),version);
-  } else home(version).catch(showError);
+  } else if (recordsView) renderRecords();
+  else home(version).catch(showError);
 }
 function refreshWaiting() {
   const hash = location.hash.slice(1);
@@ -396,7 +642,7 @@ function refreshWaiting() {
 function recordCard(record) {
   const time = new Date(record.created).toLocaleTimeString('ko-KR', {timeZone:'Asia/Seoul',hour:'2-digit',minute:'2-digit'});
   const type = record.parent ? '복습' : '문제집';
-  const link = `${base}#job/${esc(record.id)}`;
+  const link = `#job/${esc(record.id)}`;
   if (record.status !== 'done') {
     return `<a class="card record-card" href="${link}"><div class="record-heading"><div><p class="topic">${type} · ${esc(time)}</p><h3>${statuses[record.status]}</h3></div><span class="record-arrow">→</span></div></a>`;
   }
@@ -405,24 +651,102 @@ function recordCard(record) {
   return `<a class="card record-card" href="${link}"><div class="record-heading"><div><p class="topic">${type} · ${esc(time)}</p><h3>${esc(record.title)}</h3></div><span class="record-arrow">→</span></div><div class="record-stats"><span class="record-score">정답 ${c.correct}/${checked}</span>${c.incorrect?`<span class="badge warn">오답 ${c.incorrect}</span>`:''}${c.blank?`<span class="badge neutral">미응답 ${c.blank}</span>`:''}${c.already_graded?`<span class="badge neutral">이전 채점 ${c.already_graded}</span>`:''}${c.unattempted?`<span class="badge neutral">시간 내 미풀이 ${c.unattempted}</span>`:''}${c.unreadable?`<span class="badge neutral">판독 불가 ${c.unreadable}</span>`:''}</div><p class="record-summary">${esc(record.summary)}</p></a>`;
 }
 
+function mountModelSettings(container) {
+  const panel = document.querySelector('#model-settings-template').content.firstElementChild.cloneNode(true);
+  container.append(panel);
+  if (readingView) panel.querySelector('summary').textContent = '출제·채점·대화 모델 설정';
+  const form = panel.querySelector('form');
+  const model = form.querySelector('[name=model]');
+  const effort = form.querySelector('[name=effort]');
+  const save = form.querySelector('[type=submit]');
+  const refresh = panel.querySelector('[data-refresh-models]');
+  const current = panel.querySelector('[data-current-model]');
+  const status = panel.querySelector('[role=status]');
+  let catalog = null, selected = null, busy = false;
+
+  function updateEfforts(preferred, useDefault) {
+    const entry = catalog?.find(item => item.model === model.value);
+    effort.replaceChildren(new Option('추론 수준 선택', ''));
+    for (const value of entry?.efforts || []) effort.add(new Option(value, value));
+    if (entry?.efforts.includes(preferred)) effort.value = preferred;
+    else if (entry && useDefault) {
+      effort.value = entry.efforts.find(value => value === 'medium') ||
+        (entry.efforts.includes(entry.default_effort) ? entry.default_effort : entry.efforts[0]);
+    }
+    effort.disabled = busy || !entry;
+    save.disabled = busy || !entry || !effort.value;
+  }
+
+  async function load(force = false) {
+    if (busy) return;
+    busy = true;
+    refresh.disabled = model.disabled = effort.disabled = save.disabled = true;
+    status.textContent = 'Codex 모델 목록을 확인하고 있어요…';
+    try {
+      const response = await api('/api/model-settings' + (force ? '?refresh=1' : ''));
+      selected = response.selected;
+      catalog = response.models;
+      current.textContent = `${selected.model} · ${selected.effort}`;
+      model.replaceChildren(new Option('모델 선택', ''));
+      for (const entry of catalog || []) model.add(new Option(entry.label, entry.model));
+      const active = catalog?.find(entry => entry.model === selected.model);
+      model.value = active ? active.model : '';
+      status.textContent = !catalog ? '목록을 확인하지 못했어요. 현재 설정은 유지돼요.'
+        : !active ? '저장된 모델이 현재 목록에 없어요. 계속 사용하려면 목록에서 다른 모델을 선택해 주세요.'
+        : !active.efforts.includes(selected.effort) ? '저장된 추론 수준이 현재 목록에 없어요. 지원하는 수준을 선택해 주세요.' : '';
+    } catch (error) {
+      catalog = null;
+      status.textContent = error.status ? error.message : '모델 목록을 확인하지 못했어요.';
+    } finally {
+      busy = refresh.disabled = false;
+      model.disabled = !catalog?.length;
+      updateEfforts(selected?.effort, false);
+    }
+  }
+
+  panel.addEventListener('toggle', () => { if (panel.open) load(); });
+  refresh.addEventListener('click', () => load(true));
+  model.addEventListener('change', () => updateEfforts(effort.value || selected?.effort, true));
+  effort.addEventListener('change', () => { save.disabled = !model.value || !effort.value; });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (busy || !model.value || !effort.value) return;
+    busy = refresh.disabled = model.disabled = effort.disabled = save.disabled = true;
+    try {
+      const body = JSON.stringify({model: model.value, effort: effort.value});
+      const result = await api('/api/model-settings', {method:'POST',headers:{'Content-Type':'application/json'},body});
+      selected = result.selected;
+      current.textContent = `${selected.model} · ${selected.effort}`;
+      status.textContent = readingView ? '저장했어요. 다음 출제, 채점, 대화부터 적용돼요.' : '저장했어요. 다음 채점과 대화부터 적용돼요.';
+    } catch (error) {
+      status.textContent = error.status ? error.message : '설정을 저장하지 못했어요. 다시 시도해 주세요.';
+    } finally {
+      busy = refresh.disabled = model.disabled = effort.disabled = save.disabled = false;
+    }
+  });
+}
+
 async function renderRecords() {
   const request = ++recordsRequest;
   clearTimeout(timer);
-  document.querySelector('.brand').href = `${base}#home`;
   if (!document.querySelector('#record-list')) {
-    app.innerHTML = `<div class="detail-nav"><a class="back" href="${base}#home">← 학습하기</a><button id="refresh-records" type="button" class="refresh-link">↻ 기록 새로고침</button></div><section class="hero"><h1>학습 기록</h1><p>${esc(learner)}의 일별 학습과 복습 결과</p></section><div id="record-list"><p class="muted">기록을 불러오는 중…</p></div>`;
+    app.innerHTML = `<div class="detail-nav"><a class="back" href="/result/${esc(learner)}">← 종합 기록</a><button id="refresh-records" type="button" class="refresh-link">↻ 기록 새로고침</button></div><section class="hero"><h1>${subjectLabel} 학습 기록</h1><p id="record-owner">${esc(learnerName)}의 일별 학습과 복습 결과</p></section>${parentView?`<section class="card parent-discussion">${discussionPanel('overall', '전체 학습에 대해 묻기', 'parent')}</section>`:''}<div data-model-settings></div><div id="record-list"><p class="muted">기록을 불러오는 중…</p></div>`;
     document.querySelector('#refresh-records').addEventListener('click',renderRecords);
+    mountModelSettings(document.querySelector('[data-model-settings]'));
+    bindDiscussions();
   }
   try {
     const data = await api('/api/records');
     if (request !== recordsRequest) return;
+    learnerName = data.display_name || learnerName;
+    document.querySelector('#record-owner').textContent = learnerName + '의 일별 학습과 복습 결과';
     const days = new Map();
     for (const record of data.records) {
       const day = record.id.split('/')[0];
       if (!days.has(day)) days.set(day, []);
       days.get(day).push(record);
     }
-    document.querySelector('#record-list').innerHTML = days.size ? [...days].map(([day, records]) => `<section class="record-day"><div class="section-heading"><h2>${esc(day)}</h2><span class="muted">${records.length}회 학습</span></div>${records.map(recordCard).join('')}</section>`).join('') : `<section class="card empty"><h2>아직 학습 기록이 없어요.</h2><a class="secondary" href="${base}#home">학습 시작하기</a></section>`;
+    document.querySelector('#record-list').innerHTML = days.size ? [...days].map(([day, records]) => `<section class="record-day"><div class="section-heading"><h2>${esc(day)}</h2><span class="muted">${records.length}회 학습</span></div>${records.map(recordCard).join('')}</section>`).join('') : `<section class="card empty"><h2>아직 학습 기록이 없어요.</h2></section>`;
     timer = setTimeout(renderRecords, data.records.some(record=>record.status==='working'||record.status==='pending')?5000:15000);
   } catch (_) {
     if (request !== recordsRequest) return;
@@ -431,10 +755,56 @@ async function renderRecords() {
   }
 }
 
-if (recordsView) {
-  renderRecords();
-  window.addEventListener('pageshow',event=>{ if(event.persisted) renderRecords(); });
-  document.addEventListener('visibilitychange',()=>{ if(!document.hidden) renderRecords(); });
+if (landingView) {
+  if (document.body.dataset.legacyMath && location.hash.startsWith('#job/')) {
+    location.replace(document.body.dataset.legacyMath + location.search + location.hash);
+  }
+} else if (readingView) {
+  const settings = document.querySelector('[data-model-settings]');
+  if (settings) mountModelSettings(settings);
+  if (document.querySelector('[data-reading-upload]')) setupUpload();
+  for (const slot of app.querySelectorAll('[data-reading-discussion]')) {
+    const readOnly = slot.hasAttribute('data-readonly');
+    slot.innerHTML = discussionPanel('reading', readOnly ? '대화 기록' : '대화하기',
+                                     readOnly ? null : 'student', '이 키워드는 글의 어느 부분에서 나온 거야?');
+    const panel = slot.querySelector('[data-discussion]');
+    panel.dataset.readingUrl = slot.dataset.readingDiscussion;
+    panel.dataset.readingLearner = slot.dataset.readingLearner;
+  }
+  bindDiscussions();
+  const copyForm = document.querySelector('[data-copy-summary]');
+  if (copyForm) copyForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = copyForm.querySelector('button');
+    const status = copyForm.querySelector('[role="status"]');
+    if (button.disabled) return;
+    button.disabled = true;
+    status.textContent = '';
+    try {
+      const response = await fetch(copyForm.action, {
+        method:'POST', body:new URLSearchParams(new FormData(copyForm)), cache:'no-store'
+      });
+      if (!response.ok) throw new Error((await response.json()).error || '따라 쓴 문장을 저장하지 못했어요.');
+      const target = new URL(response.url);
+      target.hash = 'reading-passage';
+      if (target.pathname === location.pathname && target.search === location.search) {
+        history.replaceState(null, '', target.href);
+        location.reload();
+      } else {
+        location.assign(target.href);
+      }
+    } catch (error) {
+      status.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+} else if (recordsView) {
+  document.querySelector('.brand').href = path;
+  window.addEventListener('hashchange',route);
+  const refreshRecordView = () => location.hash.startsWith('#job/') ? refreshWaiting() : renderRecords();
+  window.addEventListener('pageshow',event=>{ if(event.persisted) refreshRecordView(); });
+  document.addEventListener('visibilitychange',()=>{ if(!document.hidden) refreshRecordView(); });
+  route();
 } else {
   window.addEventListener('hashchange',route);
   window.addEventListener('online',refreshWaiting);

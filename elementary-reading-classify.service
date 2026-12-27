@@ -1,0 +1,8 @@
+[Unit]
+Description=Collect and classify new reading articles
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/work/elementary_tutor
+Environment=PATH=%h/.nvm/versions/node/v25.7.0/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/work/elementary_tutor/reading_classifier.py --collect

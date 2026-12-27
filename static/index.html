@@ -11,6 +11,18 @@
 <body>
 <header><a class="brand" href="#home"><span class="brand-icon" aria-hidden="true">✳</span> 오늘의 수학</a><span id="date" class="date"></span></header>
 <main id="app" aria-live="polite"><section class="card waiting"><div class="spinner"></div><h2>학습 기록을 불러오는 중이에요</h2><p class="muted">잠시 기다려 주세요.</p></section></main>
+<template id="model-settings-template">
+<details class="card model-settings">
+  <summary>채점·대화 모델 설정</summary>
+  <p class="muted">현재 설정 <strong data-current-model>확인 중</strong></p>
+  <form>
+    <label>모델<select name="model" disabled></select></label>
+    <label>추론 수준<select name="effort" disabled></select></label>
+    <div><button class="secondary" type="button" data-refresh-models>목록 새로고침</button><button class="primary" type="submit" disabled>저장</button></div>
+  </form>
+  <p class="muted" role="status"></p>
+</details>
+</template>
 <template id="upload-template">
 <form id="upload-form">
   <div class="dropzone">
