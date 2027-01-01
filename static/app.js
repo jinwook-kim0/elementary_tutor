@@ -39,14 +39,14 @@ const recordsView = path.startsWith('/result/');
 const readingView = document.body.hasAttribute('data-reading');
 const landingView = document.body.hasAttribute('data-landing');
 const base = recordsView ? path.slice('/result'.length) : path;
+const subjectBase = base.split('/').slice(0, 3).join('/');
 const learner = base.split('/')[1];
-const korean = base.split('/')[2] === 'korean';
-const subject = korean ? 'korean' : 'math';
-const subjectLabel = korean ? '국어' : '수학';
-const workbookText = korean ? esc : math;
-const storageKey = korean ? `tutor:/${learner}/korean:` : `tutor:/${learner || ''}:`;
-const parentView = recordsView;
-let learnerName = learner || '학생';
+const subject = decodeURIComponent(base.split('/')[2] || '수학');
+const subjectLabel = subject;
+const subjectText = subject === '수학' ? math : esc;
+const storageSubject = subject === '국어' ? 'korean' : subject;
+const storageKey = subject === '수학' ? `tutor:/${learner || ''}:` : `tutor:/${learner}/${storageSubject}:`;
+let learnerName = document.body.dataset.learner || learner || '학생';
 if (learner && !readingView && !landingView) { document.title = `${recordsView ? subjectLabel + ' 학습 기록' : '오늘의 ' + subjectLabel} · ${learner}`; }
 let renderedStatus = '';
 let renderedResult = '';
@@ -238,7 +238,7 @@ async function preparePhotoPreview(file) {
   } finally { URL.revokeObjectURL(url); }
 }
 async function home(version) {
-  app.innerHTML = `<a class="back" href="/${esc(learner || 'tflight')}">← 과목 선택</a><section class="hero"><h1>오늘도 한 걸음!</h1>${learner?`<p class="learner-name">${esc(learner)}의 학습 기록</p>`:''}<p>${korean ? '푼 문제와 지문·보기가 있는 페이지를 순서대로 올려요.' : '푼 문제를 사진으로 올리고, 어려웠던 문제를 함께 복습해요.'}</p></section><section class="card" id="upload-section"></section><div class="section-heading"><h2>학습 기록</h2><a class="records-link" href="/result/${esc(learner || 'tflight')}/${subject}">전체 기록 →</a></div><section class="card" id="history"><p class="muted">기록을 불러오는 중…</p></section>`;
+  app.innerHTML = `<a class="back" href="/${esc(learner || 'tflight')}">← 과목 선택</a><section class="hero"><h1>오늘도 한 걸음!</h1>${learner?`<p class="learner-name">${esc(learner)}의 학습 기록</p>`:''}<p>${subject !== '수학' ? '푼 문제와 지문·보기가 있는 페이지를 순서대로 올려요.' : '푼 문제를 사진으로 올리고, 어려웠던 문제를 함께 복습해요.'}</p></section><section class="card" id="upload-section"></section><div class="section-heading"><h2>학습 기록</h2><a class="records-link" href="/result/${esc(learner || 'tflight')}/${subject}">전체 기록 →</a></div><section class="card" id="history"><p class="muted">기록을 불러오는 중…</p></section>`;
   setupUpload();
   await refreshHistory(version);
 }
@@ -372,23 +372,77 @@ function discussionPanel(scope, label, speaker, prompt) {
   return `<details class="discussion" data-discussion="${scope}"><summary>${label}</summary><div class="discussion-messages" aria-live="polite"></div>${speaker?`<form><textarea maxlength="1000" rows="2" required aria-label="학습에 대한 질문" placeholder="${placeholder}"></textarea><button type="submit">보내기</button></form>`:''}<p class="muted discussion-status" role="status"></p></details>`;
 }
 
+function discussionCard(scope) {
+  const labels = {overall:'전체 학습에 대해 묻기', session:'이번 학습에 대해 묻기'};
+  const panel = scope === 'summary'
+    ? discussionPanel(scope, recordsView ? '요약 대화 기록' : '요약에 대해 물어보기',
+                      recordsView ? null : 'student', '이 부분은 왜 고치면 좋을까?')
+    : discussionPanel(scope, labels[scope], 'parent');
+  return `<section class="card parent-discussion">${panel}</section>`;
+}
+
+function questionResults({questions, summary, weaknesses = [], discussion_indices = [], language_notes = [], refreshSource}) {
+  const discussions = new Set(discussion_indices);
+  const correct = questions.filter(q => q.status === 'correct');
+  const corrections = correct.filter(q => q.correction);
+  const ordinaryCorrect = correct.filter(q => !q.correction);
+  const mistakes = questions.filter(q => !['correct','unattempted','already_graded'].includes(q.status));
+  const count = status => questions.filter(q => q.status === status).length;
+  const readable = correct.length + count('incorrect');
+  const notes = [
+    ['blank', '중간에 건너뛴 문제', ''], ['already_graded', '이전에 채점한 문제', ' · 제외'],
+    ['unattempted', '시간 내 풀지 않은 문제', ' · 채점 제외'], ['unreadable', '읽기 어려운 문제', ''],
+  ].map(([status, label, suffix]) => {
+    const n = count(status);
+    return n ? `<p>${label} ${n}개${suffix}</p>` : '';
+  }).join('');
+  const cards = group => group.map(q => {
+    const index = questions.indexOf(q);
+    return question(q, index, discussions.has(index), refreshSource != null && q.number === refreshSource);
+  }).join('');
+  let html = `<section class="score"><strong>${correct.length}<span style="font-size:24px"> / ${readable}</span></strong>
+    <p>정답 · ${esc(summary)}</p>${notes}
+    <div class="bar"><i style="width:${readable ? correct.length/readable*100 : 0}%"></i></div></section>`;
+  if (recordsView && language_notes.length) {
+    const quotes = language_notes.map(({index, quote}) => {
+      const label = index === 'summary' ? '요약' : `${questions[index]?.number ?? index + 1}번`;
+      return `<li>${esc(label)} · “${esc(quote)}”</li>`;
+    }).join('');
+    html += `<section class="card"><h2>대화에서 짚은 표현</h2><ul class="steps">${quotes}</ul></section>`;
+  }
+  if (mistakes.length) {
+    const title = count('incorrect') ? '오답과 해설' : '풀이와 해설';
+    html += `<div class="section-heading"><h2>${title}</h2></div>${cards(mistakes)}`;
+  }
+  if (ordinaryCorrect.length) {
+    html += `<details class="correct-questions"><summary>맞힌 문제 ${ordinaryCorrect.length}개 보기</summary>${cards(ordinaryCorrect)}</details>`;
+  }
+  if (weaknesses.length) {
+    const steps = weaknesses.map(w => `<li>${subjectText(typeof w === 'string' ? w : w.description)}</li>`).join('');
+    html += `<section class="card"><h3>다음에 다시 확인해요</h3><ul class="steps">${steps}</ul></section>`;
+  }
+  if (corrections.length) {
+    html += `<div class="section-heading"><h2>대화 후 정답 인정</h2></div>${cards(corrections)}`;
+  }
+  return html;
+}
+
 function question(q, index, hasDiscussion, canRefreshPractice) {
   const label = q.correction ? '정답 인정' : ({incorrect:'다시 풀어 봐요',blank:'함께 풀어 봐요',unreadable:'확인 필요'}[q.status] || '정답');
   const page = q.page ? (/^\d+$/.test(q.page) ? `${q.page}쪽` : q.page) : '';
-  const problem = q.printed_question ? `<div class="problem-text"><h4>문제</h4><p>${workbookText(q.printed_question)}</p></div>` : '';
+  const choices = q.choices?.length
+    ? `<ol class="question-choices">${q.choices.map(choice => `<li>${subjectText(choice)}</li>`).join('')}</ol>` : '';
+  const problem = q.printed_question ? `<div class="problem-text"><h4>문제</h4><p>${subjectText(q.printed_question)}</p>${choices}</div>` : '';
   const discussion = !recordsView || hasDiscussion
     ? discussionPanel(index, recordsView ? '대화 기록' : '이 문제 물어보기', recordsView ? null : 'student') : '';
-  return `<article class="card"><div class="question-title"><div><h3>${esc(q.number)}번</h3><p class="topic">${page?`${esc(page)} · `:''}${esc(q.topic)}</p></div><span class="badge ${q.status==='unreadable'?'neutral':q.status==='correct'?'':'warn'}">${label}</span></div>${problem}<div class="answers"><div class="answer ${q.status==='incorrect'?'wrong':''}"><small>내 답</small><strong>${workbookText(q.student_answer || '—')}</strong></div><div class="answer good"><small>${q.correction?'인정한 답':'정답'}</small><strong>${workbookText(q.correct_answer || '—')}</strong></div></div>${diagram(q.diagram)}${q.explanation.length?`<h3>같이 살펴볼까요?</h3><ol class="steps">${q.explanation.map(step=>`<li>${workbookText(step)}</li>`).join('')}</ol>`:''}${discussion}${canRefreshPractice?'<div data-practice-refresh></div>':''}</article>`;
+  return `<article class="card"><div class="question-title"><div><h3>${esc(q.number)}번</h3><p class="topic">${page?`${esc(page)} · `:''}${esc(q.topic)}</p></div><span class="badge ${q.status==='unreadable'?'neutral':q.status==='correct'?'':'warn'}">${label}</span></div>${problem}<div class="answers"><div class="answer ${q.status==='incorrect'?'wrong':''}"><small>내 답</small><strong>${subjectText(q.student_answer || '—')}</strong></div><div class="answer good"><small>${q.correction?'인정한 답':'정답'}</small><strong>${subjectText(q.correct_answer || '—')}</strong></div></div>${diagram(q.diagram)}${q.explanation.length?`<h3>같이 살펴볼까요?</h3><ol class="steps">${q.explanation.map(step=>`<li>${subjectText(step)}</li>`).join('')}</ol>`:''}${discussion}${canRefreshPractice?'<div data-practice-refresh></div>':''}</article>`;
 }
 
 function bindDiscussions(jobId) {
   for (const panel of app.querySelectorAll('[data-discussion]')) {
     const scope = panel.dataset.discussion;
-    const readingUrl = panel.dataset.readingUrl;
-    const url = readingUrl || (scope === 'overall' ? '/api/discussion/overall' : `/api/discussion/${jobId}/${scope}`);
-    const request = options => api(url, options, readingUrl ? '' : base);
-    const renderText = readingUrl ? esc : workbookText;
-    const name = panel.dataset.readingLearner || learnerName;
+    const url = scope === 'overall' ? '/api/discussion/overall' : `/api/discussion/${jobId}/${scope}`;
+    const request = options => api(url, options, subjectBase);
     const log = panel.querySelector('.discussion-messages');
     const form = panel.querySelector('form');
     const input = form?.querySelector('textarea');
@@ -396,16 +450,14 @@ function bindDiscussions(jobId) {
     const status = panel.querySelector('.discussion-status');
     let timer, busy = false, revision = 0, draft;
     function show(turns) {
-      log.innerHTML = turns.map(turn => `<p class="chat-user"><strong>${turn.speaker==='parent'?'parent':esc(name)} &gt;</strong> ${renderText(turn.text)}</p>${turn.reply?`<p class="chat-reply"><strong>Codex &gt;</strong> ${renderText(turn.reply)}${turn.correction?' <span class="badge">채점 정정 반영</span>':''}</p>`:''}`).join('');
+      log.innerHTML = turns.map(turn => `<p class="chat-user"><strong>${turn.speaker==='parent'?'parent':esc(learnerName)} &gt;</strong> ${subjectText(turn.text)}</p>${turn.reply?`<p class="chat-reply"><strong>Codex &gt;</strong> ${subjectText(turn.reply)}${turn.correction?' <span class="badge">채점 정정 반영</span>':''}</p>`:''}`).join('');
+      const latest = turns[turns.length - 1];
+      const pending = latest && ['pending','working'].includes(latest.status);
       if (!form) {
-        const latest = turns[turns.length - 1];
-        const pending = latest && ['pending','working'].includes(latest.status);
         status.textContent = !turns.length ? '아직 기록된 대화가 없어요.' : pending ? '아직 답변을 준비하고 있어요.' : latest.status === 'error' ? (latest.error || '마지막 질문에 대한 답변이 저장되지 않았어요.') : '';
         if (pending) timer = setTimeout(refresh, 2500);
         return;
       }
-      const latest = turns[turns.length - 1];
-      const pending = latest && ['pending','working'].includes(latest.status);
       send.disabled = Boolean(pending);
       status.textContent = pending ? '답변을 준비하고 있어요…' : (latest?.error || '');
       if (latest?.status === 'error') {
@@ -422,7 +474,7 @@ function bindDiscussions(jobId) {
         update.className = 'refresh-link';
         update.textContent = '정정된 채점 결과 보기';
         update.addEventListener('click', () => {
-          if (readingUrl) location.reload();
+          if (readingView) location.reload();
           else refreshWaiting();
         });
         log.append(update);
@@ -628,34 +680,11 @@ function renderDetail(job,id,version) {
     return;
   }
   const result = job.result;
-  const discussions = new Set(job.discussion_indices || []);
-  const renderQuestion = q => {
-    const index = result.questions.indexOf(q);
-    return question(q,index,discussions.has(index),q.number === job.practice_refresh?.sources[0]);
-  };
-  const correct = result.questions.filter(q=>q.status==='correct');
-  const corrections = correct.filter(q=>q.correction);
-  const ordinaryCorrect = correct.filter(q=>!q.correction);
-  const readable = result.questions.filter(q=>q.status==='correct' || q.status==='incorrect').length;
-  const blanks = result.questions.filter(q=>q.status==='blank').length;
-  const unattempted = result.questions.filter(q=>q.status==='unattempted').length;
-  const duplicates = result.questions.filter(q=>q.status==='already_graded').length;
-  const mistakes = result.questions.filter(q=>!['correct','unattempted','already_graded'].includes(q.status));
-  const unreadable = result.questions.filter(q=>q.status==='unreadable').length;
-  app.innerHTML = `${back}<div class="hero"><h1>${esc(result.title)}</h1><p>${job.parent?'복습 결과':'오늘의 채점 결과'}</p></div><section class="score"><strong>${correct.length}<span style="font-size:24px"> / ${readable}</span></strong><p>정답 · ${esc(result.summary)}</p>${blanks?`<p>중간에 건너뛴 문제 ${blanks}개</p>`:''}${duplicates?`<p>이전에 채점한 문제 ${duplicates}개 · 제외</p>`:''}${unattempted?`<p>시간 내 풀지 않은 문제 ${unattempted}개 · 채점 제외</p>`:''}${unreadable?`<p>읽기 어려운 문제 ${unreadable}개</p>`:''}<div class="bar"><i style="width:${readable?correct.length/readable*100:0}%"></i></div></section>${mistakes.length?`<div class="section-heading"><h2>${mistakes.some(q=>q.status==='incorrect')?'오답과 해설':'풀이와 해설'}</h2></div>`+mistakes.map(renderQuestion).join(''):''}${ordinaryCorrect.length?`<details class="correct-questions"><summary>맞힌 문제 ${ordinaryCorrect.length}개 보기</summary>${ordinaryCorrect.map(renderQuestion).join('')}</details>`:''}${result.weaknesses.length?`<section class="card"><h3>다음에 다시 확인해요</h3><ul class="steps">${result.weaknesses.map(w=>`<li>${workbookText(typeof w==='string'?w:w.description)}</li>`).join('')}</ul></section>`:''}`;
-  if (corrections.length) {
-    app.innerHTML += '<div class="section-heading"><h2>대화 후 정답 인정</h2></div>' + corrections.map(renderQuestion).join('');
-  }
+  const cards = questionResults({...result, discussion_indices: job.discussion_indices,
+    language_notes: job.language_notes, refreshSource: job.practice_refresh?.sources[0]});
+  app.innerHTML = `${back}<div class="hero"><h1>${esc(result.title)}</h1><p>${job.parent?'복습 결과':'오늘의 채점 결과'}</p></div>${cards}`;
   if (recordsView) {
-    if (job.language_notes?.length) {
-      const notes = job.language_notes.map(({index, quote}) => {
-        const question = result.questions[index];
-        return `<li>${esc(question?.number ?? index + 1)}번 · “${esc(quote)}”</li>`;
-      }).join('');
-      app.querySelector('.score').insertAdjacentHTML('afterend',
-        `<section class="card"><h2>대화에서 짚은 표현</h2><ul class="steps">${notes}</ul></section>`);
-    }
-    if (parentView) app.innerHTML += `<section class="card parent-discussion">${discussionPanel('session', '이번 학습에 대해 묻기', 'parent')}</section>`;
+    app.innerHTML += discussionCard('session');
     if (result.practice.length) {
       app.innerHTML += `<section class="card practice-card"><h2>복습 문제 ${result.practice.length}개</h2><a class="secondary" href="${base}/pdf/${esc(job.id)}" target="_blank" rel="noopener">복습 문제 PDF 보기 ↗</a>${job.review?`<a class="secondary" href="#job/${esc(job.review)}">복습 결과 보기</a>`:''}</section>`;
     }
@@ -711,6 +740,7 @@ function recordCard(record) {
 function mountModelSettings(container) {
   const panel = document.querySelector('#model-settings-template').content.firstElementChild.cloneNode(true);
   container.append(panel);
+  if (landingView) panel.querySelector('summary').textContent = '기본 모델 설정';
   if (readingView) panel.querySelector('summary').textContent = '출제·채점·대화 모델 설정';
   const form = panel.querySelector('form');
   const model = form.querySelector('[name=model]');
@@ -719,7 +749,22 @@ function mountModelSettings(container) {
   const refresh = panel.querySelector('[data-refresh-models]');
   const current = panel.querySelector('[data-current-model]');
   const status = panel.querySelector('[role=status]');
+  const endpoint = landingView ? path : base;
+  const inherit = panel.querySelector('[data-inherit]');
   let catalog = null, selected = null, busy = false;
+  inherit.addEventListener('click', async () => {
+    if (busy) return;
+    inherit.disabled = true;
+    try {
+      await api('/api/model-settings', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({inherit:true})}, endpoint);
+      await load();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      inherit.disabled = false;
+    }
+  });
 
   function updateEfforts(preferred, useDefault) {
     const entry = catalog?.find(item => item.model === model.value);
@@ -740,10 +785,11 @@ function mountModelSettings(container) {
     refresh.disabled = model.disabled = effort.disabled = save.disabled = true;
     status.textContent = 'Codex 모델 목록을 확인하고 있어요…';
     try {
-      const response = await api('/api/model-settings' + (force ? '?refresh=1' : ''));
+      const response = await api('/api/model-settings' + (force ? '?refresh=1' : ''), undefined, endpoint);
       selected = response.selected;
+      inherit.hidden = landingView || response.inherited;
       catalog = response.models;
-      current.textContent = `${selected.model} · ${selected.effort}`;
+      current.textContent = `${selected.model} · ${selected.effort}${response.inherited ? ' (기본)' : ''}`;
       model.replaceChildren(new Option('모델 선택', ''));
       for (const entry of catalog || []) model.add(new Option(entry.label, entry.model));
       const active = catalog?.find(entry => entry.model === selected.model);
@@ -771,7 +817,8 @@ function mountModelSettings(container) {
     busy = refresh.disabled = model.disabled = effort.disabled = save.disabled = true;
     try {
       const body = JSON.stringify({model: model.value, effort: effort.value});
-      const result = await api('/api/model-settings', {method:'POST',headers:{'Content-Type':'application/json'},body});
+      const result = await api('/api/model-settings', {method:'POST',headers:{'Content-Type':'application/json'},body}, endpoint);
+      inherit.hidden = landingView;
       selected = result.selected;
       current.textContent = `${selected.model} · ${selected.effort}`;
       status.textContent = readingView ? '저장했어요. 다음 출제, 채점, 대화부터 적용돼요.' : '저장했어요. 다음 채점과 대화부터 적용돼요.';
@@ -787,9 +834,10 @@ async function renderRecords() {
   const request = ++recordsRequest;
   clearTimeout(timer);
   if (!document.querySelector('#record-list')) {
-    app.innerHTML = `<div class="detail-nav"><a class="back" href="/result/${esc(learner)}">← 종합 기록</a><button id="refresh-records" type="button" class="refresh-link">↻ 기록 새로고침</button></div><section class="hero"><h1>${subjectLabel} 학습 기록</h1><p id="record-owner">${esc(learnerName)}의 일별 학습과 복습 결과</p></section>${parentView?`<section class="card parent-discussion">${discussionPanel('overall', '전체 학습에 대해 묻기', 'parent')}</section>`:''}<div data-model-settings></div><div id="record-list"><p class="muted">기록을 불러오는 중…</p></div>`;
+    app.innerHTML = `<div class="detail-nav"><a class="back" href="/result/${esc(learner)}">← 종합 기록</a><button id="refresh-records" type="button" class="refresh-link">↻ 기록 새로고침</button></div><section class="hero"><h1>${subjectLabel} 학습 기록</h1><p id="record-owner">${esc(learnerName)}의 일별 학습과 복습 결과</p></section>${discussionCard('overall')}<div data-model-settings></div><div data-student-instructions></div><div id="record-list"><p class="muted">기록을 불러오는 중…</p></div>`;
     document.querySelector('#refresh-records').addEventListener('click',renderRecords);
     mountModelSettings(document.querySelector('[data-model-settings]'));
+    mountStudentInstructions(document.querySelector('[data-student-instructions]'));
     bindDiscussions();
   }
   try {
@@ -812,24 +860,129 @@ async function renderRecords() {
   }
 }
 
+function mountStudentInstructions(container) {
+  const endpoint = `${path}/api/instructions`;
+  container.innerHTML = `<details class="card instruction-editor">
+    <summary>${landingView ? '공통' : readingView ? '독해' : subjectLabel} Codex 지침 편집</summary>
+    <form>
+      <label for="instruction-file">지침 파일</label>
+      <select id="instruction-file" disabled></select>
+      <label for="instruction-markdown">Markdown</label>
+      <textarea id="instruction-markdown" rows="15" spellcheck="false" disabled></textarea>
+      <button type="submit" class="primary" disabled>저장</button>
+      <p class="muted" role="status"></p>
+    </form>
+  </details>`;
+  const panel = container.querySelector('details');
+  const form = panel.querySelector('form');
+  const select = form.querySelector('select');
+  const editor = form.querySelector('textarea');
+  const save = form.querySelector('button');
+  const status = form.querySelector('[role="status"]');
+  const documents = new Map();
+  let active, opening = false;
+
+  async function openDocument(filename) {
+    select.disabled = editor.disabled = save.disabled = true;
+    status.textContent = '지침을 불러오고 있어요.';
+    try {
+      if (!documents.has(filename)) {
+        const file = await api(`${endpoint}/${encodeURIComponent(filename)}`, undefined, '');
+        documents.set(filename, {...file, draft:file.markdown});
+      }
+      active = filename;
+      editor.value = documents.get(active).draft;
+      editor.disabled = false;
+      save.disabled = editor.value === documents.get(active).markdown;
+      status.textContent = '';
+    } catch (error) {
+      if (active) {
+        select.value = active;
+        editor.disabled = false;
+        save.disabled = editor.value === documents.get(active).markdown;
+      }
+      status.textContent = error.message;
+    } finally {
+      select.disabled = false;
+    }
+  }
+
+  panel.addEventListener('toggle', async () => {
+    if (!panel.open || opening || active) return;
+    opening = true;
+    status.textContent = '지침 목록을 불러오고 있어요.';
+    try {
+      const {documents:files} = await api(endpoint, undefined, '');
+      const groups = new Map();
+      for (const {name, area, label} of files) {
+        if (!groups.has(area)) {
+          const group = document.createElement('optgroup');
+          group.label = area;
+          groups.set(area, group);
+        }
+        groups.get(area).append(new Option(`${label} · ${name}`, name));
+      }
+      select.replaceChildren(...groups.values());
+      await openDocument(select.value);
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      opening = false;
+    }
+  });
+  select.addEventListener('change', () => openDocument(select.value));
+  editor.addEventListener('input', () => {
+    const file = documents.get(active);
+    file.draft = editor.value;
+    save.disabled = file.draft === file.markdown;
+    status.textContent = save.disabled ? '' : '저장하지 않은 변경사항이 있어요.';
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const {draft, revision} = documents.get(active);
+    select.disabled = editor.disabled = save.disabled = true;
+    status.textContent = '저장하고 있어요.';
+    try {
+      const file = await api(`${endpoint}/${encodeURIComponent(active)}`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({markdown:draft, revision})
+      }, '');
+      documents.set(active, {...file, draft:file.markdown});
+      editor.value = file.markdown;
+      status.textContent = '저장했어요. 다음 Codex 호출부터 적용돼요.';
+    } catch (error) {
+      status.textContent = error.message;
+      save.disabled = false;
+    } finally {
+      select.disabled = editor.disabled = false;
+    }
+  });
+}
+
 if (landingView) {
+  const registration = document.querySelector('[data-register-student]');
+  if (registration) mountRegistration(registration);
   if (document.body.dataset.legacyMath && location.hash.startsWith('#job/')) {
     location.replace(document.body.dataset.legacyMath + location.search + location.hash);
   }
+  const instructions = document.querySelector('[data-student-instructions]');
+  if (instructions) mountStudentInstructions(instructions);
+  const models = document.querySelector('[data-model-settings]');
+  if (models) mountModelSettings(models);
 } else if (readingView) {
   bindPhotos();
   const settings = document.querySelector('[data-model-settings]');
   if (settings) mountModelSettings(settings);
+  const instructions = document.querySelector('[data-student-instructions]');
+  if (instructions) mountStudentInstructions(instructions);
   if (document.querySelector('[data-reading-upload]')) setupUpload();
-  for (const slot of app.querySelectorAll('[data-reading-discussion]')) {
-    const readOnly = slot.hasAttribute('data-readonly');
-    slot.innerHTML = discussionPanel('reading', readOnly ? '대화 기록' : '대화하기',
-                                     readOnly ? null : 'student', '이 답이 왜 틀렸는지, 지문의 어느 부분을 봐야 해?');
-    const panel = slot.querySelector('[data-discussion]');
-    panel.dataset.readingUrl = slot.dataset.readingDiscussion;
-    panel.dataset.readingLearner = slot.dataset.readingLearner;
+  const results = app.querySelector('[data-questions]');
+  if (results) results.innerHTML = questionResults(JSON.parse(results.dataset.questions));
+  for (const slot of app.querySelectorAll('[data-chat]')) {
+    slot.innerHTML = discussionCard(slot.dataset.chat);
   }
-  bindDiscussions();
+  bindDiscussions(results?.dataset.job);
   const readingChat = document.querySelector('#reading-discussion .discussion');
   if (readingChat) {
     const openChat = () => { if (location.hash === '#reading-discussion') readingChat.open = true; };
@@ -878,3 +1031,169 @@ if (landingView) {
   if (!location.hash && savedRoute && savedRoute.startsWith('job/')) location.replace(`#${savedRoute}`);
   else route();
 }
+function studentFields(registering) {
+  const grades = Array.from({length:12}, (_,index) => {
+    const school = index < 6 ? '초등학교' : index < 9 ? '중학교' : '고등학교';
+    const year = index < 6 ? index + 1 : (index - 6) % 3 + 1;
+    return `<option value="${index + 1}">${school} ${year}학년</option>`;
+  });
+  return `
+    <label>이름<input class="text-input" name="display_name" placeholder="학습 화면에 표시할 이름" maxlength="40" required></label>
+    <label>생년월일 <span class="muted">(선택)</span>
+      <input class="text-input" name="birth_date" type="date" min="1900-01-01"></label>
+    <output class="muted" data-age></output>
+    <label>현재 학년<select name="grade" ${registering ? 'required' : ''}>
+      <option value="">${registering ? '학년 선택' : '미설정'}</option>${grades.join('')}</select></label>
+    <label class="profile-notify"><input name="notify" type="checkbox"> 채점 결과 알림</label>`;
+}
+
+function bindBirthDate(form, registering) {
+  const birth = form.elements.birth_date;
+  const grade = form.elements.grade;
+  const output = form.querySelector('[data-age]');
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone:'Asia/Seoul', year:'numeric', month:'2-digit', day:'2-digit'
+  }).formatToParts(new Date());
+  const today = Object.fromEntries(parts.map(({type,value}) => [type,value]));
+  birth.max = `${today.year}-${today.month}-${today.day}`;
+  let suggest = registering;
+  grade.addEventListener('change', () => { suggest = !grade.value; });
+  function updateAge() {
+    const valid = birth.value && birth.validity.valid;
+    if (!valid) {
+      output.textContent = '';
+      if (suggest) grade.value = '';
+      return;
+    }
+    const birthYear = Number(birth.value.slice(0,4));
+    const age = Number(today.year) - birthYear - Number(birth.max.slice(5) < birth.value.slice(5));
+    output.textContent = `만 ${age}세`;
+    if (suggest) {
+      const schoolYear = Number(today.year) - Number(Number(today.month) < 3);
+      const estimated = schoolYear - birthYear - 6;
+      grade.value = estimated >= 1 && estimated <= 12 ? String(estimated) : '';
+      if (grade.value) output.textContent += ' · 추천 학년을 확인해 주세요.';
+    }
+  }
+  birth.addEventListener('input', updateAge);
+  return updateAge;
+}
+
+function formSettings(form) {
+  const settings = {};
+  for (const input of form.elements) {
+    if (!input.name) continue;
+    if (input.type === 'checkbox') settings[input.name] = input.checked;
+    else if (input.name === 'grade') settings.grade = Number(input.value) || null;
+    else settings[input.name] = input.value;
+  }
+  return settings;
+}
+
+function mountRegistration(container) {
+  container.innerHTML = `<form>${studentFields(true)}
+    <p role="status" class="error"></p>
+    <div class="registration-actions">
+      <button type="button" class="secondary">취소</button>
+      <button class="primary" type="submit">학생 추가</button>
+    </div>
+  </form>`;
+  const form = container.querySelector('form');
+  const status = form.querySelector('[role=status]');
+  const submit = form.querySelector('[type=submit]');
+  const cancel = form.querySelector('[type=button]');
+  bindBirthDate(form, true);
+  cancel.addEventListener('click', () => {
+    if (document.referrer && new URL(document.referrer).origin === location.origin) {
+      history.back();
+      return;
+    }
+    app.innerHTML = `<section class="card"><h2>등록을 취소했어요.</h2>
+      <a class="secondary" href="${esc(path)}">다시 입력하기</a></section>`;
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = cancel.disabled = true;
+    status.textContent = '';
+    try {
+      const result = await api(`/${learner}/register`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(formSettings(form))
+      }, '');
+      if (recordsView && base.split('/')[2] && !result.subjects.includes(subject)) {
+        location.replace('/result/' + learner);
+      } else {
+        location.reload();
+      }
+    } catch (error) {
+      status.textContent = error.message;
+      submit.disabled = cancel.disabled = false;
+    }
+  });
+}
+
+function mountProfileSettings(container) {
+  const endpoint = path + '/api/profile';
+  const difficulty = {easy:'쉬움', medium:'보통', hard:'어려움'};
+  const span = {one:'한 단락', two:'두 단락', 'three-four':'서너 단락', whole:'글 전체'};
+  const options = labels => Object.entries(labels).map(([value,label]) =>
+    `<option value="${value}">${label}</option>`).join('');
+  const fields = readingView ? `
+    <label>난이도<select name="difficulty">${options(difficulty)}</select></label>
+    <label>지문 분량<select name="span">${options(span)}</select></label>
+    <label><input name="auto_adjust" type="checkbox"> 학습 5회마다 난이도·분량 자동 조정</label>` : studentFields(false);
+  container.innerHTML = `<details class="card instruction-editor"><summary>${readingView ? '독해 난이도와 분량' : '학생 프로필'}</summary>
+    <form hidden>${fields}<button class="primary">저장</button></form>
+    <p class="muted" role="status"></p><div data-changes></div></details>`;
+  const panel = container.querySelector('details');
+  const form = panel.querySelector('form');
+  const status = panel.querySelector('[role=status]');
+  const updateAge = readingView ? null : bindBirthDate(form, false);
+  const changeLog = panel.querySelector('[data-changes]');
+  let previous, busy = false;
+  function show(data) {
+    previous = data.settings;
+    for (const [key,value] of Object.entries(previous)) {
+      const input = form.elements.namedItem(key);
+      if (input.type === 'checkbox') input.checked = value;
+      else input.value = value ?? '';
+    }
+    if (updateAge) updateAge();
+    form.hidden = false;
+    if (data.history?.length) {
+      const label = item => `${difficulty[item.difficulty]} · ${span[item.span]} · 자동 ${item.auto_adjust ? '켬' : '끔'}`;
+      changeLog.innerHTML = '<h3>최근 변경</h3>' + data.history.slice().reverse().map(item =>
+        `<p>${esc(item.date.slice(0,10))} · ${esc(item.reason)}<br><span class="muted">${label(item.previous)} → ${label(item.current)}</span></p>`).join('');
+    }
+  }
+  panel.addEventListener('toggle', async () => {
+    if (!panel.open || previous || busy) return;
+    busy = true;
+    try {
+      show(await api(endpoint, undefined, ''));
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      busy = false;
+    }
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (busy || !previous) return;
+    const settings = formSettings(form);
+    busy = true;
+    try {
+      show(await api(endpoint, {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({settings, previous})}, ''));
+      if (!readingView) app.querySelector('.hero p').textContent = previous.display_name;
+      status.textContent = '저장했어요.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      busy = false;
+    }
+  });
+}
+
+const profileSettings = document.querySelector('[data-profile-settings]');
+if (profileSettings) mountProfileSettings(profileSettings);

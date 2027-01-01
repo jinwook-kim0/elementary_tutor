@@ -5,6 +5,8 @@ import subprocess
 import threading
 import time
 
+from student_profile import load_student_profile
+
 
 class CatalogUnavailable(RuntimeError):
     pass
@@ -14,25 +16,17 @@ class CodexModelUnavailable(RuntimeError):
     pass
 
 
-MODEL_KEYS = {'math': 'codex', 'reading': 'reading_codex', 'korean': 'korean_codex'}
-
-
-def load_student_profile(data, student):
-    path = (data / 'students' / student if student else data) / 'profile.json'
-    try:
-        return json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return {}
-
-
 def model_settings(profile, subject):
-    env_prefix = {'reading': 'READING_CODEX_', 'korean': 'KOREAN_CODEX_'}.get(subject)
+    env_prefix = {'독해': 'READING_CODEX_', '국어': 'KOREAN_CODEX_'}.get(subject)
     defaults = {'model': os.environ.get('TUTOR_CODEX_MODEL') or 'gpt-6.2-sol',
                 'effort': os.environ.get('TUTOR_CODEX_EFFORT') or 'medium'}
     if env_prefix:
         defaults['model'] = os.environ.get(env_prefix + 'MODEL') or defaults['model']
         defaults['effort'] = os.environ.get(env_prefix + 'EFFORT') or defaults['effort']
-    return {**defaults, **profile.get(MODEL_KEYS[subject], {})}
+    selection = profile.get('subjects', {}).get(subject, {}).get('codex')
+    if selection is None and subject in ('독해', '국어'):
+        selection = profile.get('reading_codex' if subject == '독해' else 'korean_codex')
+    return {**defaults, **profile.get('codex', {}), **(selection or {})}
 
 
 def unavailable_model_error(message):

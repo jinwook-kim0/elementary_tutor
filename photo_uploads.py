@@ -10,7 +10,7 @@ from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
 import threading
 
-from reading_codex import invoke_codex
+from tutor_codex import invoke_codex
 
 
 PHOTO_PREPARATION_ERROR = '사진을 준비하지 못했어요. 다시 시도해 주세요.'

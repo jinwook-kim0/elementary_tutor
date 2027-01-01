@@ -9,7 +9,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from reading_codex import invoke_codex
+from tutor_codex import invoke_codex
 from reading_sources import DB, SOURCES, collect, create_schema
 
 

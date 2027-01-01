@@ -1,5 +1,10 @@
-- id: elementary_tutor_seoyoon_reading_print
-  alias: 서윤이 읽기 학습지 아침 인쇄
+# Home Assistant 자동화 예시 · 이미 등록했다면 중복으로 추가하지 마세요.
+# 아래 목록을 automations.yaml에 추가하거나 !include_dir_merge_list 폴더에 복사하세요.
+# 인쇄할 학생은 학습 서버의 data/reading-print-student에 아이디 한 줄로 지정합니다.
+# 시각은 HA 현지 시간입니다. 한국 공휴일은 호출 스크립트에서 제외합니다.
+# 스크립트 복사와 shell_command 설정은 install.md의 아침 인쇄 절차를 따르세요.
+- id: elementary_tutor_reading_print
+  alias: 독해 학습지 아침 인쇄
   triggers:
     - trigger: time
       at: '09:00:00'
