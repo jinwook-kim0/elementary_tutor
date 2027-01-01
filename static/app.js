@@ -33,7 +33,7 @@ let timer;
 let routeVersion = 0;
 let previewUrls = [];
 const MAX_PHOTOS = 50;
-const statuses = {pending:'채점 대기', working:'채점 중', done:'채점 완료', error:'채점 오류'};
+const statuses = {preparing:'사진 준비 중', pending:'채점 대기', working:'채점 중', done:'채점 완료', error:'채점 오류'};
 const path = location.pathname.replace(/\/+$/, '');
 const recordsView = path.startsWith('/result/');
 const readingView = document.body.hasAttribute('data-reading');
@@ -113,7 +113,7 @@ function setupUpload(parent = '') {
       const tile = document.createElement('div');
       tile.className = 'photo-tile';
       const image = document.createElement('img');
-      image.src = item.url;
+      if (item.url) image.src = item.url;
       image.alt = `선택한 사진 ${index + 1}`;
       const number = document.createElement('span');
       number.className = 'photo-number';
@@ -126,14 +126,15 @@ function setupUpload(parent = '') {
       remove.addEventListener('click', () => {
         if (busy) return;
         selected.splice(index, 1);
-        URL.revokeObjectURL(item.url);
+        if (item.url) URL.revokeObjectURL(item.url);
         previewUrls = previewUrls.filter(url => url !== item.url);
         uploadId = '';
         status.classList.remove('error');
         status.textContent = selected.length ? `사진 ${selected.length}/${maxPhotos}장 준비됨` : '';
         renderPreviews();
       });
-      tile.append(image, number, remove);
+      if (item.url) tile.append(image);
+      tile.append(number, remove);
       previews.append(tile);
     }
     refreshControls();
@@ -152,10 +153,10 @@ function setupUpload(parent = '') {
     try {
       for (const [index, file] of additions.entries()) {
         status.textContent = `사진 준비 중 (${index + 1}/${additions.length})`;
-        const prepared = await preparePhoto(file);
+        const preview = await preparePhotoPreview(file);
         if (version !== routeVersion) return;
-        const item = {blob:prepared.blob, name:prepared.name, url:URL.createObjectURL(prepared.preview)};
-        previewUrls.push(item.url);
+        const item = {blob:file, name:file.name, url:preview ? URL.createObjectURL(preview) : ''};
+        if (item.url) previewUrls.push(item.url);
         selected.push(item);
         uploadId = '';
         renderPreviews();
@@ -221,31 +222,19 @@ function setupUpload(parent = '') {
   });
 }
 
-async function preparePhoto(file) {
+async function preparePhotoPreview(file) {
   const url = URL.createObjectURL(file);
   try {
     const image = new Image();
     await new Promise((resolve,reject) => {image.onload=resolve;image.onerror=reject;image.src=url;});
-    const scale = Math.min(1, 2400 / Math.max(image.naturalWidth,image.naturalHeight));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(image.naturalWidth*scale));
-    canvas.height = Math.max(1, Math.round(image.naturalHeight*scale));
-    const context = canvas.getContext('2d');
-    context.fillStyle='#fff'; context.fillRect(0,0,canvas.width,canvas.height); context.drawImage(image,0,0,canvas.width,canvas.height);
     const thumbnail = document.createElement('canvas');
-    const thumbnailScale = Math.min(1, 320 / Math.max(canvas.width,canvas.height));
-    thumbnail.width = Math.max(1,Math.round(canvas.width*thumbnailScale));
-    thumbnail.height = Math.max(1,Math.round(canvas.height*thumbnailScale));
-    thumbnail.getContext('2d').drawImage(canvas,0,0,thumbnail.width,thumbnail.height);
-    const [blob, preview] = await Promise.all([
-      new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.86)),
-      new Promise(resolve=>thumbnail.toBlob(resolve,'image/jpeg',0.78))
-    ]);
-    if (!blob) throw new Error('사진 변환 실패');
-    return {blob, preview:preview || blob, name:'photo.jpg'};
+    const scale = Math.min(1, 320 / Math.max(image.naturalWidth,image.naturalHeight));
+    thumbnail.width = Math.max(1,Math.round(image.naturalWidth*scale));
+    thumbnail.height = Math.max(1,Math.round(image.naturalHeight*scale));
+    thumbnail.getContext('2d').drawImage(image,0,0,thumbnail.width,thumbnail.height);
+    return await new Promise(resolve=>thumbnail.toBlob(resolve,'image/jpeg',0.78));
   } catch (_) {
-    const blob = new Blob([await file.arrayBuffer()],{type:file.type});
-    return {blob, preview:blob, name:file.name};
+    return null;
   } finally { URL.revokeObjectURL(url); }
 }
 async function home(version) {
@@ -271,18 +260,20 @@ async function refreshHistory(version) {
 }
 const photoList = job => `<section class="card"><h3>올린 사진 ${job.photos.length}장</h3><div class="photos-list">${job.photos.map((name,index)=>`<a data-photo-index="${index}" href="${base}/photo/${esc(job.id)}/${esc(name)}" target="_blank" rel="noopener"><img loading="lazy" class="detail-photo" src="${base}/thumb/${esc(job.id)}/${esc(name)}" alt="학습 사진 ${index+1}"></a>`).join('')}</div></section>`;
 
-function bindPhotos(job) {
-  for (const link of app.querySelectorAll('[data-photo-index]')) {
+function bindPhotos() {
+  const links = [...app.querySelectorAll('[data-photo-index]')];
+  const urls = links.map(link => link.href);
+  for (const [index, link] of links.entries()) {
     link.addEventListener('click', event => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       if (typeof HTMLDialogElement === 'undefined') return;
       event.preventDefault();
-      openPhotos(job, Number(link.dataset.photoIndex));
+      openPhotos(urls, index);
     });
   }
 }
 
-function openPhotos(job, index) {
+function openPhotos(urls, index) {
   const dialog = document.createElement('dialog');
   dialog.className = 'photo-viewer';
   dialog.setAttribute('aria-label', '올린 사진 보기');
@@ -305,16 +296,16 @@ function openPhotos(job, index) {
   function show() {
     scale = 1; x = 0; y = 0;
     transform();
-    original.href = `${base}/photo/${job.id}/${job.photos[index]}`;
+    original.href = urls[index];
     image.src = original.href;
     image.alt = `학습 사진 ${index+1}`;
-    dialog.querySelector('span').textContent = `${index+1} / ${job.photos.length}`;
+    dialog.querySelector('span').textContent = `${index+1} / ${urls.length}`;
     prev.disabled = index === 0;
-    next.disabled = index === job.photos.length-1;
+    next.disabled = index === urls.length-1;
   }
   function movePage(step) {
     const target = index+step;
-    if (target < 0 || target >= job.photos.length) return;
+    if (target < 0 || target >= urls.length) return;
     index = target;
     show();
   }
@@ -381,13 +372,13 @@ function discussionPanel(scope, label, speaker, prompt) {
   return `<details class="discussion" data-discussion="${scope}"><summary>${label}</summary><div class="discussion-messages" aria-live="polite"></div>${speaker?`<form><textarea maxlength="1000" rows="2" required aria-label="학습에 대한 질문" placeholder="${placeholder}"></textarea><button type="submit">보내기</button></form>`:''}<p class="muted discussion-status" role="status"></p></details>`;
 }
 
-function question(q, index, hasDiscussion) {
-  const label = {incorrect:'다시 풀어 봐요',blank:'함께 풀어 봐요',unreadable:'확인 필요'}[q.status] || '정답';
+function question(q, index, hasDiscussion, canRefreshPractice) {
+  const label = q.correction ? '정답 인정' : ({incorrect:'다시 풀어 봐요',blank:'함께 풀어 봐요',unreadable:'확인 필요'}[q.status] || '정답');
   const page = q.page ? (/^\d+$/.test(q.page) ? `${q.page}쪽` : q.page) : '';
   const problem = q.printed_question ? `<div class="problem-text"><h4>문제</h4><p>${workbookText(q.printed_question)}</p></div>` : '';
   const discussion = !recordsView || hasDiscussion
     ? discussionPanel(index, recordsView ? '대화 기록' : '이 문제 물어보기', recordsView ? null : 'student') : '';
-  return `<article class="card"><div class="question-title"><div><h3>${esc(q.number)}번</h3><p class="topic">${page?`${esc(page)} · `:''}${esc(q.topic)}</p></div><span class="badge ${q.status==='unreadable'?'neutral':q.status==='correct'?'':'warn'}">${label}</span></div>${problem}<div class="answers"><div class="answer ${q.status==='incorrect'?'wrong':''}"><small>내 답</small><strong>${workbookText(q.student_answer || '—')}</strong></div><div class="answer good"><small>정답</small><strong>${workbookText(q.correct_answer || '—')}</strong></div></div>${diagram(q.diagram)}${q.explanation.length?`<h3>같이 살펴볼까요?</h3><ol class="steps">${q.explanation.map(step=>`<li>${workbookText(step)}</li>`).join('')}</ol>`:''}${discussion}</article>`;
+  return `<article class="card"><div class="question-title"><div><h3>${esc(q.number)}번</h3><p class="topic">${page?`${esc(page)} · `:''}${esc(q.topic)}</p></div><span class="badge ${q.status==='unreadable'?'neutral':q.status==='correct'?'':'warn'}">${label}</span></div>${problem}<div class="answers"><div class="answer ${q.status==='incorrect'?'wrong':''}"><small>내 답</small><strong>${workbookText(q.student_answer || '—')}</strong></div><div class="answer good"><small>${q.correction?'인정한 답':'정답'}</small><strong>${workbookText(q.correct_answer || '—')}</strong></div></div>${diagram(q.diagram)}${q.explanation.length?`<h3>같이 살펴볼까요?</h3><ol class="steps">${q.explanation.map(step=>`<li>${workbookText(step)}</li>`).join('')}</ol>`:''}${discussion}${canRefreshPractice?'<div data-practice-refresh></div>':''}</article>`;
 }
 
 function bindDiscussions(jobId) {
@@ -396,7 +387,7 @@ function bindDiscussions(jobId) {
     const readingUrl = panel.dataset.readingUrl;
     const url = readingUrl || (scope === 'overall' ? '/api/discussion/overall' : `/api/discussion/${jobId}/${scope}`);
     const request = options => api(url, options, readingUrl ? '' : base);
-    const renderText = readingUrl ? esc : math;
+    const renderText = readingUrl ? esc : workbookText;
     const name = panel.dataset.readingLearner || learnerName;
     const log = panel.querySelector('.discussion-messages');
     const form = panel.querySelector('form');
@@ -405,7 +396,7 @@ function bindDiscussions(jobId) {
     const status = panel.querySelector('.discussion-status');
     let timer, busy = false, revision = 0, draft;
     function show(turns) {
-      log.innerHTML = turns.map(turn => `<p class="chat-user"><strong>${turn.speaker==='parent'?'parent':esc(name)} &gt;</strong> ${renderText(turn.text)}</p>${turn.reply?`<p class="chat-reply"><strong>Codex &gt;</strong> ${renderText(turn.reply)}</p>`:''}`).join('');
+      log.innerHTML = turns.map(turn => `<p class="chat-user"><strong>${turn.speaker==='parent'?'parent':esc(name)} &gt;</strong> ${renderText(turn.text)}</p>${turn.reply?`<p class="chat-reply"><strong>Codex &gt;</strong> ${renderText(turn.reply)}${turn.correction?' <span class="badge">채점 정정 반영</span>':''}</p>`:''}`).join('');
       if (!form) {
         const latest = turns[turns.length - 1];
         const pending = latest && ['pending','working'].includes(latest.status);
@@ -424,6 +415,17 @@ function bindDiscussions(jobId) {
         retry.textContent = '답변 다시 요청';
         retry.addEventListener('click', () => submit({...latest, retry:true}, false));
         log.append(retry);
+      }
+      if (!pending && turns.some(turn => turn.correction)) {
+        const update = document.createElement('button');
+        update.type = 'button';
+        update.className = 'refresh-link';
+        update.textContent = '정정된 채점 결과 보기';
+        update.addEventListener('click', () => {
+          if (readingUrl) location.reload();
+          else refreshWaiting();
+        });
+        log.append(update);
       }
       if (pending) timer = setTimeout(refresh, 2500);
     }
@@ -493,10 +495,46 @@ function renderPrint(job, version) {
   });
   if (state.status==='pending' || state.status==='submitting') {
     schedule(async ()=>{
-      try { renderPrint(await api(`/api/job/${job.id}`),version); }
+      try {
+        const updated = await api(`/api/job/${job.id}`);
+        if (version === routeVersion) renderDetail(updated,job.id,version);
+      }
       catch (_) { if (version === routeVersion) renderPrint(job,version); }
     },version,3500);
   }
+}
+
+function renderPracticeRefresh(job, version) {
+  const container = document.querySelector('[data-practice-refresh]');
+  const info = job.practice_refresh;
+  if (!container || !info || version !== routeVersion) return;
+  clearTimeout(container.printTimer);
+  if (!info.remaining) {
+    container.textContent = '정정 후 인쇄할 복습 문제가 남아 있지 않아요.';
+    return;
+  }
+  const state = info.print?.status;
+  const waiting = state === 'pending' || state === 'submitting';
+  container.innerHTML = `<p class="muted">정답으로 인정된 문항의 복습 문제는 갱신 학습지에서 빠져요.</p>${info.has_pdf?`<a class="secondary" href="${base}/pdf-revised/${esc(job.id)}" target="_blank" rel="noopener">갱신 복습지 PDF 보기 ↗</a>`:''}
+    ${info.can_print?'<button class="secondary" data-refresh-print type="button">복습문제 갱신 &amp; 인쇄</button>':''}
+    <p class="muted" role="status">${waiting?'갱신 학습지를 프린터로 보내고 있어요.':state==='submitted'?'갱신 학습지 출력 요청을 보냈어요.':esc(info.print?.error || '')}</p>`;
+  const button = container.querySelector('[data-refresh-print]');
+  if (button) button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      await api(`/api/refresh-practice/${job.id}`, {method:'POST'});
+      renderPracticeRefresh(await api(`/api/job/${job.id}`), version);
+    } catch (error) {
+      if (!container.isConnected) return;
+      container.querySelector('[role=status]').textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  if (waiting) container.printTimer = setTimeout(async () => {
+    if (!container.isConnected || version !== routeVersion) return;
+    try { renderPracticeRefresh(await api(`/api/job/${job.id}`), version); }
+    catch (_) { if (container.isConnected) renderPracticeRefresh(job, version); }
+  }, 3500);
 }
 async function detail(id, version) {
   const request = ++detailRequest;
@@ -557,11 +595,15 @@ function renderDetail(job,id,version) {
   learnerName = job.display_name || learnerName;
   const back = detailNavigation();
   if(job.status !== 'done') {
+    const received = job.status === 'preparing' || job.status === 'pending';
+    const waitMessage = job.status === 'error' ? job.error
+      : job.status === 'preparing' ? '사진을 받았어요. 방향을 확인한 뒤 채점을 시작해요.'
+      : '화면을 닫고 나중에 다시 열어도 채점은 계속 진행돼요.';
     if (renderedStatus !== job.status) {
-      app.innerHTML = `${back}<section class="card waiting">${job.status==='error'?'':'<div class="spinner"></div>'}<h2>${job.status==='error'?'채점을 완료하지 못했어요':job.status==='pending'?'사진을 잘 받았어요!':'열심히 채점하고 있어요'}</h2><p id="wait-message" class="muted">${job.status==='error'?esc(job.error):'사진은 저장됐어요. 화면을 닫고 나중에 다시 열어도 채점은 계속 진행돼요.'}</p>${job.status==='error'?(recordsView?'':'<button id="retry" class="primary">채점 다시 시도</button>'):'<p id="batch-progress" class="muted wait-detail"></p>'}</section>${photoList(job)}`;
+      app.innerHTML = `${back}<section class="card waiting">${job.status==='error'?'':'<div class="spinner"></div>'}<h2>${job.status==='error'?'학습을 완료하지 못했어요':received?'사진을 잘 받았어요!':'열심히 채점하고 있어요'}</h2><p id="wait-message" class="muted">${esc(waitMessage)}</p>${job.status==='error'?(recordsView?'':'<button id="retry" class="primary">다시 시도</button>'):'<p id="batch-progress" class="muted wait-detail"></p>'}</section>${job.photos_ready===false?'':photoList(job)}`;
       renderedStatus = job.status;
       bindDetailRefresh(id,version);
-      bindPhotos(job);
+      bindPhotos();
       if (job.status === 'error' && !recordsView) {
         document.querySelector('#retry').addEventListener('click',async event=>{
           event.currentTarget.disabled = true;
@@ -570,35 +612,49 @@ function renderDetail(job,id,version) {
         });
       }
     } else {
-      document.querySelector('#wait-message').textContent = job.status==='error' ? job.error : '사진은 저장됐어요. 화면을 닫고 나중에 다시 열어도 채점은 계속 진행돼요.';
+      document.querySelector('#wait-message').textContent = waitMessage;
     }
     const progress = document.querySelector('#batch-progress');
-    if (progress) progress.textContent = job.progress ? `사진 ${job.progress.completed}/${job.progress.total}장 분석 완료` : '완료되면 자동으로 해설이 표시돼요.';
+    if (progress) progress.textContent = job.status==='preparing' ? '' : job.progress ? `사진 ${job.progress.completed}/${job.progress.total}장 분석 완료` : '완료되면 자동으로 해설이 표시돼요.';
     schedule(()=>detail(id,version),version,job.status==='error'?8000:5000);
     return;
   }
-  const snapshot = JSON.stringify([job.result,job.review,recordsView ? job.discussion_indices : null]);
+  const snapshot = JSON.stringify([job.result,job.review,job.practice_refresh?.sources,recordsView ? [job.discussion_indices, job.language_notes] : null]);
   if (renderedStatus==='done' && renderedResult===snapshot) {
     const refresh = document.querySelector('#refresh-detail');
     if (refresh) refresh.textContent = '↻ 결과 새로고침';
     if(job.result.practice.length) renderPrint(job,version);
+    renderPracticeRefresh(job,version);
     return;
   }
   const result = job.result;
   const discussions = new Set(job.discussion_indices || []);
   const renderQuestion = q => {
     const index = result.questions.indexOf(q);
-    return question(q,index,discussions.has(index));
+    return question(q,index,discussions.has(index),q.number === job.practice_refresh?.sources[0]);
   };
   const correct = result.questions.filter(q=>q.status==='correct');
+  const corrections = correct.filter(q=>q.correction);
+  const ordinaryCorrect = correct.filter(q=>!q.correction);
   const readable = result.questions.filter(q=>q.status==='correct' || q.status==='incorrect').length;
   const blanks = result.questions.filter(q=>q.status==='blank').length;
   const unattempted = result.questions.filter(q=>q.status==='unattempted').length;
   const duplicates = result.questions.filter(q=>q.status==='already_graded').length;
   const mistakes = result.questions.filter(q=>!['correct','unattempted','already_graded'].includes(q.status));
   const unreadable = result.questions.filter(q=>q.status==='unreadable').length;
-  app.innerHTML = `${back}<div class="hero"><h1>${esc(result.title)}</h1><p>${job.parent?'복습 결과':'오늘의 채점 결과'}</p></div><section class="score"><strong>${correct.length}<span style="font-size:24px"> / ${readable}</span></strong><p>정답 · ${esc(result.summary)}</p>${blanks?`<p>중간에 건너뛴 문제 ${blanks}개</p>`:''}${duplicates?`<p>이전에 채점한 문제 ${duplicates}개 · 제외</p>`:''}${unattempted?`<p>시간 내 풀지 않은 문제 ${unattempted}개 · 채점 제외</p>`:''}${unreadable?`<p>읽기 어려운 문제 ${unreadable}개</p>`:''}<div class="bar"><i style="width:${readable?correct.length/readable*100:0}%"></i></div></section>${mistakes.length?`<div class="section-heading"><h2>${mistakes.some(q=>q.status==='incorrect')?'오답과 해설':'풀이와 해설'}</h2></div>`+mistakes.map(renderQuestion).join(''):''}${correct.length?`<details class="correct-questions"><summary>맞힌 문제 ${correct.length}개 보기</summary>${correct.map(renderQuestion).join('')}</details>`:''}${result.weaknesses.length?`<section class="card"><h3>다음에 다시 확인해요</h3><ul class="steps">${result.weaknesses.map(w=>`<li>${workbookText(typeof w==='string'?w:w.description)}</li>`).join('')}</ul></section>`:''}`;
+  app.innerHTML = `${back}<div class="hero"><h1>${esc(result.title)}</h1><p>${job.parent?'복습 결과':'오늘의 채점 결과'}</p></div><section class="score"><strong>${correct.length}<span style="font-size:24px"> / ${readable}</span></strong><p>정답 · ${esc(result.summary)}</p>${blanks?`<p>중간에 건너뛴 문제 ${blanks}개</p>`:''}${duplicates?`<p>이전에 채점한 문제 ${duplicates}개 · 제외</p>`:''}${unattempted?`<p>시간 내 풀지 않은 문제 ${unattempted}개 · 채점 제외</p>`:''}${unreadable?`<p>읽기 어려운 문제 ${unreadable}개</p>`:''}<div class="bar"><i style="width:${readable?correct.length/readable*100:0}%"></i></div></section>${mistakes.length?`<div class="section-heading"><h2>${mistakes.some(q=>q.status==='incorrect')?'오답과 해설':'풀이와 해설'}</h2></div>`+mistakes.map(renderQuestion).join(''):''}${ordinaryCorrect.length?`<details class="correct-questions"><summary>맞힌 문제 ${ordinaryCorrect.length}개 보기</summary>${ordinaryCorrect.map(renderQuestion).join('')}</details>`:''}${result.weaknesses.length?`<section class="card"><h3>다음에 다시 확인해요</h3><ul class="steps">${result.weaknesses.map(w=>`<li>${workbookText(typeof w==='string'?w:w.description)}</li>`).join('')}</ul></section>`:''}`;
+  if (corrections.length) {
+    app.innerHTML += '<div class="section-heading"><h2>대화 후 정답 인정</h2></div>' + corrections.map(renderQuestion).join('');
+  }
   if (recordsView) {
+    if (job.language_notes?.length) {
+      const notes = job.language_notes.map(({index, quote}) => {
+        const question = result.questions[index];
+        return `<li>${esc(question?.number ?? index + 1)}번 · “${esc(quote)}”</li>`;
+      }).join('');
+      app.querySelector('.score').insertAdjacentHTML('afterend',
+        `<section class="card"><h2>대화에서 짚은 표현</h2><ul class="steps">${notes}</ul></section>`);
+    }
     if (parentView) app.innerHTML += `<section class="card parent-discussion">${discussionPanel('session', '이번 학습에 대해 묻기', 'parent')}</section>`;
     if (result.practice.length) {
       app.innerHTML += `<section class="card practice-card"><h2>복습 문제 ${result.practice.length}개</h2><a class="secondary" href="${base}/pdf/${esc(job.id)}" target="_blank" rel="noopener">복습 문제 PDF 보기 ↗</a>${job.review?`<a class="secondary" href="#job/${esc(job.review)}">복습 결과 보기</a>`:''}</section>`;
@@ -614,8 +670,9 @@ function renderDetail(job,id,version) {
   app.innerHTML += photoList(job);
   if(!recordsView && document.querySelector('#upload-section')) setupUpload(job.id);
   if(result.practice.length) renderPrint(job,version);
+  renderPracticeRefresh(job,version);
   bindDetailRefresh(id,version);
-  bindPhotos(job);
+  bindPhotos();
   bindDiscussions(job.id);
   renderedResult = snapshot;
   renderedStatus = 'done';
@@ -747,7 +804,7 @@ async function renderRecords() {
       days.get(day).push(record);
     }
     document.querySelector('#record-list').innerHTML = days.size ? [...days].map(([day, records]) => `<section class="record-day"><div class="section-heading"><h2>${esc(day)}</h2><span class="muted">${records.length}회 학습</span></div>${records.map(recordCard).join('')}</section>`).join('') : `<section class="card empty"><h2>아직 학습 기록이 없어요.</h2></section>`;
-    timer = setTimeout(renderRecords, data.records.some(record=>record.status==='working'||record.status==='pending')?5000:15000);
+    timer = setTimeout(renderRecords, data.records.some(record=>['preparing','pending','working'].includes(record.status))?5000:15000);
   } catch (_) {
     if (request !== recordsRequest) return;
     document.querySelector('#record-list').innerHTML = '<section class="card"><p class="muted">서버 연결을 기다리고 있어요. 자동으로 다시 확인할게요.</p></section>';
@@ -760,18 +817,25 @@ if (landingView) {
     location.replace(document.body.dataset.legacyMath + location.search + location.hash);
   }
 } else if (readingView) {
+  bindPhotos();
   const settings = document.querySelector('[data-model-settings]');
   if (settings) mountModelSettings(settings);
   if (document.querySelector('[data-reading-upload]')) setupUpload();
   for (const slot of app.querySelectorAll('[data-reading-discussion]')) {
     const readOnly = slot.hasAttribute('data-readonly');
     slot.innerHTML = discussionPanel('reading', readOnly ? '대화 기록' : '대화하기',
-                                     readOnly ? null : 'student', '이 키워드는 글의 어느 부분에서 나온 거야?');
+                                     readOnly ? null : 'student', '이 답이 왜 틀렸는지, 지문의 어느 부분을 봐야 해?');
     const panel = slot.querySelector('[data-discussion]');
     panel.dataset.readingUrl = slot.dataset.readingDiscussion;
     panel.dataset.readingLearner = slot.dataset.readingLearner;
   }
   bindDiscussions();
+  const readingChat = document.querySelector('#reading-discussion .discussion');
+  if (readingChat) {
+    const openChat = () => { if (location.hash === '#reading-discussion') readingChat.open = true; };
+    window.addEventListener('hashchange', openChat);
+    openChat();
+  }
   const copyForm = document.querySelector('[data-copy-summary]');
   if (copyForm) copyForm.addEventListener('submit', async event => {
     event.preventDefault();

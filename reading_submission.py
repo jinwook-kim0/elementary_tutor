@@ -12,11 +12,15 @@ from datetime import date
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from model_catalog import CodexModelUnavailable
+import grading_notifications as notifications
+from model_catalog import CodexModelUnavailable, load_student_profile
+from photo_uploads import PHOTO_PREPARATION_ERROR, queue_upload, stage_photo
 from reading_codex import invoke_codex, reading_model_settings
 from reading_rubric import RUBRIC_RULES
 from reading_tutor import (DB, INTEGER, SHEET_ID, STRING, STUDENT_ID, SUMMARY_PASS_SCORE,
                            canonical_reading_path, connect, initialize, latest_worksheet, object_schema, pdf_path, read_profile)
+from student_feedback import STUDENT_FEEDBACK_TONE
+from worksheet_qr import agreed_rotation, read_qr_codes
 
 POST_PATH = re.compile(rf'/({STUDENT_ID})/reading/(upload|final|copy)/({SHEET_ID})')
 HOME_UPLOAD = re.compile(rf'/({STUDENT_ID})/reading/upload')
@@ -65,6 +69,44 @@ def queue_submission(db, student, sheet_id):
     threading.Thread(target=grade_submission, args=(db, student, sheet_id), daemon=True).start()
 
 
+def send_notification(db, student, sheet_id):
+    if not notifications.origin_for(db.parent, student):
+        return
+    with closing(connect(db)) as connection:
+        row = connection.execute(
+            "SELECT payload_json, attempts FROM reading_notifications WHERE sheet_id=? AND student=? AND status='pending'",
+            (sheet_id, student),
+        ).fetchone()
+        if not row:
+            return
+        status = notifications.send(db.parent, student, json.loads(row['payload_json']), row['attempts'])
+        with connection:
+            connection.execute("UPDATE reading_notifications SET status=?, attempts=attempts+1 WHERE sheet_id=?",
+                               (status, sheet_id))
+    if status == 'pending':
+        notifications.enqueue(send_notification, db, student, sheet_id, delay=30)
+
+
+def queue_reading_upload(db, student, sheet_id):
+    with closing(connect(db)) as connection:
+        submission = get_submission(connection, student, sheet_id)
+    if not submission or submission['status'] != 'preparing':
+        return
+    photos = [db.parent / path for path in json.loads(submission['photos_json'])]
+
+    def finished(error):
+        with closing(connect(db)) as connection, connection:
+            changed = connection.execute("""
+                UPDATE reading_submissions SET status=?, error=?
+                WHERE student=? AND sheet_id=? AND status='preparing' AND photos_json=?
+            """, ('error' if error else 'pending', PHOTO_PREPARATION_ERROR if error else None,
+                  student, sheet_id, submission['photos_json'])).rowcount
+        if changed and not error:
+            queue_submission(db, student, sheet_id)
+
+    queue_upload(photos, finished)
+
+
 def resume_submissions(db=DB):
     with closing(connect(db)) as connection:
         initialize(connection)
@@ -84,46 +126,49 @@ def resume_submissions(db=DB):
                   )
             """)
         rows = connection.execute(
-            "SELECT student, sheet_id FROM reading_submissions WHERE status='pending'"
+            "SELECT student, sheet_id, status FROM reading_submissions WHERE status IN ('preparing', 'pending')"
         ).fetchall()
         final_rows = connection.execute("""
             SELECT student, id FROM reading_worksheets
             WHERE json_extract(feedback_json, '$.final_feedback_status')='pending'
         """).fetchall()
+        notification_rows = connection.execute(
+            "SELECT student, sheet_id FROM reading_notifications WHERE status='pending'"
+        ).fetchall()
     for row in rows:
-        queue_submission(db, row['student'], row['sheet_id'])
+        queue = queue_reading_upload if row['status'] == 'preparing' else queue_submission
+        queue(db, row['student'], row['sheet_id'])
     for row in final_rows:
         queue_final_feedback(db, row['student'], row['id'])
+    for row in notification_rows:
+        notifications.enqueue(send_notification, db, row['student'], row['sheet_id'])
 
 
-def recognize_worksheet(connection, student, files):
-    from PIL import Image, ImageOps
-    import zxingcpp
-
+def recognize_worksheet(connection, student, files, selected_sheet=None):
     found = set()
+    rotations = []
     for file in files:
-        try:
-            with Image.open(file) as picture:
-                image = ImageOps.exif_transpose(picture).convert('L')
-                image.thumbnail((2400, 2400))
-                for barcode in zxingcpp.read_barcodes(image, formats=zxingcpp.BarcodeFormat.QRCode):
-                    text = barcode.text.strip()
-                    link = re.fullmatch(rf'/({STUDENT_ID})/reading/worksheet/({SHEET_ID})',
-                                        canonical_reading_path(urlsplit(text).path))
-                    if link:
-                        if link[1] != student:
-                            raise ValueError('다른 학생의 학습지예요.')
-                        found.add(link[2])
-                    elif re.fullmatch(SHEET_ID, text):
-                        found.add(text)
-        except OSError as error:
-            raise ValueError('사진을 읽을 수 없어요. JPEG 또는 PNG 사진을 다시 올려 주세요.') from error
-        finally:
-            file.seek(0)
-    if len(found) > 1:
+        angles = []
+        for text, rotation in read_qr_codes(file):
+            try:
+                path = urlsplit(text).path
+            except ValueError:
+                continue
+            link = re.fullmatch(rf'/({STUDENT_ID})/reading/worksheet/({SHEET_ID})',
+                                canonical_reading_path(path))
+            if link:
+                if link[1] != student:
+                    raise ValueError('다른 학생의 학습지예요.')
+                found.add(link[2])
+                angles.append(rotation)
+            elif re.fullmatch(SHEET_ID, text):
+                found.add(text)
+                angles.append(rotation)
+        rotations.append(agreed_rotation(angles))
+    if len(found) > 1 or (found and selected_sheet and selected_sheet not in found):
         raise ValueError('서로 다른 학습지가 보여요. 한 학습지씩 올려 주세요.')
-    if found:
-        return found.pop()
+    if found or selected_sheet:
+        return next(iter(found), selected_sheet), rotations
     eligible = connection.execute("""
         SELECT w.id FROM reading_worksheets w
         LEFT JOIN reading_submissions s ON s.sheet_id=w.id
@@ -131,16 +176,15 @@ def recognize_worksheet(connection, student, files):
         ORDER BY w.study_date DESC, w.rowid DESC LIMIT 2
     """, (student,)).fetchall()
     if len(eligible) == 1:
-        return eligible[0]['id']
-    raise ValueError('학습지 오른쪽 위 QR이 보이도록 다시 찍어 주세요.')
+        return eligible[0]['id'], rotations
+    raise ValueError('학습지 오른쪽 위나 왼쪽 아래 QR이 보이도록 다시 찍어 주세요.')
 
 
-def submit_photos(db, student, sheet_id, files, save_photo):
+def submit_photos(db, student, sheet_id, files):
     if not 1 <= len(files) <= 4:
         raise ValueError('학습지 사진을 1~4장 선택해 주세요.')
     with closing(connect(db)) as connection, connection:
-        if sheet_id is None:
-            sheet_id = recognize_worksheet(connection, student, files)
+        sheet_id, rotations = recognize_worksheet(connection, student, files, sheet_id)
         connection.execute('BEGIN IMMEDIATE')
         if not latest_worksheet(connection, student, sheet_id):
             raise ValueError('학습지를 찾을 수 없습니다.')
@@ -153,21 +197,21 @@ def submit_photos(db, student, sheet_id, files, save_photo):
         try:
             for index, file in enumerate(files, 1):
                 path = directory / f'{index:02}.jpg'
-                save_photo(file, path)
+                stage_photo(file, path, qr_rotation=rotations[index - 1])
                 paths.append(path.relative_to(db.parent).as_posix())
             connection.execute("""
                 INSERT INTO reading_submissions (sheet_id, student, status, photos_json)
-                VALUES (?, ?, 'pending', ?)
+                VALUES (?, ?, 'preparing', ?)
                 ON CONFLICT (sheet_id) DO UPDATE SET
-                    status='pending', photos_json=excluded.photos_json, error=NULL
+                    status='preparing', photos_json=excluded.photos_json, error=NULL
             """, (sheet_id, student, json.dumps(paths)))
         except OSError as error:
             shutil.rmtree(directory)
-            raise ValueError('사진을 읽을 수 없어요. JPEG 또는 PNG 사진을 다시 올려 주세요.') from error
+            raise ValueError('사진을 읽을 수 없어요. JPEG, PNG 또는 HEIC 사진을 다시 올려 주세요.') from error
         except Exception:
             shutil.rmtree(directory)
             raise
-    queue_submission(db, student, sheet_id)
+    queue_reading_upload(db, student, sheet_id)
     return sheet_id
 
 
@@ -193,7 +237,7 @@ def grade_submission(db, student, sheet_id):
                 '읽지 마세요. 선택 번호는 1~4, 빈칸이나 판독 불가 답은 null입니다. '
                 '손글씨 요약은 확인 가능한 문장만 옮기고 못 읽었으면 null을 반환하세요. '
                 '사진에서 학습지 번호가 명확하면 visible_sheet_id에 넣고, 보이지 않으면 null을 반환하세요. '
-                + SUMMARY_SCORE_RULE + EDIT_RULE +
+                + STUDENT_FEEDBACK_TONE + SUMMARY_SCORE_RULE + EDIT_RULE +
                 f'손글씨로 쓴 요약을 읽어 summary_score에 내부 점수를 적으세요. 판독하기 어렵거나 빈칸이면 null입니다. '
                 f'{SUMMARY_PASS_SCORE}점 이상이면 잘한 점과 필요한 작은 첨삭만 주세요. '
                 '기준 미달이나 미확인 답안에는 첨삭을 비우고, 잘 잡은 점과 고쳐 쓸 힌트 하나를 짧게 주세요. '
@@ -229,6 +273,7 @@ def grade_submission(db, student, sheet_id):
                  'correct': selected == question['answer'], 'explanation': question['explanation']}
                 for selected, question in zip(answers, worksheet['questions'])
             ]
+            origin = notifications.origin_for(db.parent, student)
             with connection:
                 connection.execute(
                     'UPDATE reading_worksheets SET feedback_json=? WHERE id=? AND student=?',
@@ -238,6 +283,22 @@ def grade_submission(db, student, sheet_id):
                     "UPDATE reading_submissions SET status='done' WHERE sheet_id=? AND student=?",
                     (sheet_id, student)
                 )
+                if origin:
+                    name = load_student_profile(db.parent, student).get('display_name') or student
+                    payload = {
+                        'id': f'{student}/reading/{sheet_id}',
+                        'title': f'{name} · 읽기 채점 완료',
+                        'correct': sum(item['correct'] for item in feedback['objective']),
+                        'total': len(feedback['objective']),
+                        'comment': notifications.short_comment(feedback['summary_feedback']),
+                        'url': f'{origin}/result/{student}/reading/worksheet/{sheet_id}',
+                    }
+                    connection.execute(
+                        "INSERT INTO reading_notifications (sheet_id, student, payload_json) VALUES (?, ?, ?)",
+                        (sheet_id, student, json.dumps(payload, ensure_ascii=False)),
+                    )
+            if origin:
+                notifications.enqueue(send_notification, db, student, sheet_id)
     except Exception as error:
         print(f'Reading grading {sheet_id}: {error}', file=sys.stderr, flush=True)
         public_error = str(error) if isinstance(error, (ValueError, CodexModelUnavailable)) and not isinstance(error, json.JSONDecodeError) else (
@@ -325,7 +386,7 @@ def review_final_summary(db, student, sheet_id):
             profile = worksheet.get('profile') or read_profile(connection, student, date.fromisoformat(sheet['study_date']))
             prompt = (
                 '당신은 이 학생의 문해력·독해 선생님입니다. 학생이 고쳐 쓴 요약을 지정된 지문에 근거해 평가하세요. '
-                + SUMMARY_SCORE_RULE + EDIT_RULE +
+                + STUDENT_FEEDBACK_TONE + SUMMARY_SCORE_RULE + EDIT_RULE +
                 '뜻이 같은 다른 표현은 인정하고 의미를 바꾸지 않는 맞춤법 차이는 감점하지 마세요. '
                 '요약 기준의 필수 핵심을 정확히 담고 사실 오류가 없다면, 선택 정보를 생략하거나 인정 가능한 방향 중 '
                 '하나만 선택했다는 이유로 90점 미만을 주지 마세요. 낮은 점수를 주기 전에는 실제로 빠진 필수 핵심 '
@@ -466,16 +527,14 @@ def save_copy(db, student, sheet_id, choice, text):
             raise ValueError('따라 쓸 문장 하나를 선택해 주세요.')
         if not 1 <= len(text) <= 300:
             raise ValueError('따라 쓴 문장을 적어 주세요.')
-        feedback.update(copy_example=examples[int(choice) - 1], copied_summary=text)
+        number = int(choice)
+        feedback.update(copy_example_number=number, copy_example=examples[number - 1], copied_summary=text)
         connection.execute('UPDATE reading_worksheets SET feedback_json=? WHERE id=? AND student=?',
                            (json.dumps(feedback, ensure_ascii=False), sheet_id, student))
 
 
 def summary_form(root, sheet_id, attempt):
-    from reading_discussion import panel
-
-    student = root.removeprefix('/').removesuffix('/reading')
-    return (f'<section class="card">{panel(student, sheet_id)}'
+    return ('<section class="card">'
             f'<form action="{root}/final/{sheet_id}" method="post">'
             f'<input type="hidden" name="attempt" value="{attempt}">'
             '<a class="back" href="#reading-passage">↑ 읽은 지문 다시 보기</a>'
@@ -485,9 +544,6 @@ def summary_form(root, sheet_id, attempt):
 
 
 def final_summary_html(root, sheet_id, result):
-    from reading_discussion import panel
-
-    student = root.removeprefix('/').removesuffix('/reading')
     attempts = result.get('summary_attempts') or []
     final = result.get('final_summary')
     status = result.get('final_feedback_status')
@@ -518,7 +574,7 @@ def final_summary_html(root, sheet_id, result):
     feedback = (f'<section id="final-summary" class="card">{summary}<h2>요약 피드백</h2>'
                 f'<p>{html.escape(result["final_feedback"])}</p>'
                 + (f'<h3>다음 요약에서 참고할 점</h3><p>{html.escape(note)}</p>' if note else '')
-                + edit + ('' if awaiting_revision else panel(student, sheet_id)) + '</section>')
+                + edit + '<a class="back" href="#reading-discussion">이 피드백에 대해 물어보기</a></section>')
     if awaiting_revision:
         keywords = keyword_hints_html(attempts[-1])
         hints = f'<section class="card"><h2>다시 쓸 때 참고할 키워드</h2>{keywords}</section>' if keywords else ''
@@ -537,8 +593,7 @@ def final_summary_html(root, sheet_id, result):
                 '<textarea class="text-input" id="copy" name="copy" rows="3" maxlength="300" required></textarea>'
                 '<button class="primary" type="submit">따라 쓰고 완료하기</button>'
                 '<p class="error" role="status"></p></form></section>')
-    copied = (f'<p>따라 쓴 문장 · {html.escape(result["copied_summary"])}</p>' if result.get('copied_summary') else '')
-    return feedback + f'<section class="card complete"><h2>학습 완료</h2>{copied}</section>'
+    return feedback + copy_record_html(result) + '<section class="card complete"><h2>학습 완료</h2></section>'
 
 
 def keyword_hints_html(attempt):
@@ -552,6 +607,33 @@ def keyword_hints_html(attempt):
             entries = ''.join(f'<li>{html.escape(word)}</li>' for word in words)
             blocks.append(f'<h3>{heading}</h3><ul class="steps">{entries}</ul>')
     return ''.join(blocks)
+
+
+def copy_record_html(result):
+    examples = result.get('final_examples') or []
+    copied = result.get('copied_summary')
+    selected = result.get('copy_example')
+    selected_number = result.get('copy_example_number')
+    if (type(selected_number) is not int or not 1 <= selected_number <= len(examples)
+            or examples[selected_number - 1] != selected):
+        matches = [number for number, example in enumerate(examples, 1) if example == selected]
+        selected_number = matches[0] if len(matches) == 1 else None
+    if not (examples or copied or selected):
+        return ''
+    content = ''
+    if examples:
+        items = []
+        for number, example in enumerate(examples, 1):
+            label = ' <span class="badge">고른 예시</span>' if number == selected_number else ''
+            items.append(f'<li>{html.escape(example)}{label}</li>')
+        content += '<h2>제시한 요약 예시</h2><ol class="steps">' + ''.join(items) + '</ol>'
+    if selected and selected_number is None:
+        label = 'h3' if content else 'h2'
+        content += f'<{label}>고른 예시</{label}><p>{html.escape(selected)}</p>'
+    if copied:
+        label = 'h3' if content else 'h2'
+        content += f'<{label}>따라 쓴 문장</{label}><p>{html.escape(copied)}</p>'
+    return f'<section class="card reading-copy-record">{content}</section>'
 
 
 def parent_summary_html(result):
@@ -577,9 +659,7 @@ def parent_summary_html(result):
             + notes + keyword_hints_html(attempt)
             + summary_edit_html(attempt['text'], attempt.get('edits')) + '</section>'
         )
-    if result.get('copied_summary'):
-        cards.append('<section class="card"><h2>따라 쓴 문장</h2>'
-                     f'<p>{html.escape(result["copied_summary"])}</p></section>')
+    cards.append(copy_record_html(result))
     return ''.join(cards)
 
 
@@ -594,34 +674,43 @@ def submission_html(student, sheet, submission, parent=False):
 
     sheet_id = sheet['id']
     root = f'{"/result" if parent else ""}/{student}/reading'
-    if submission and submission['status'] in ('pending', 'working'):
+    if submission and submission['status'] in ('preparing', 'pending', 'working'):
+        title = '사진 방향을 확인하고 있어요' if submission['status'] == 'preparing' else '채점 중이에요'
         return (passage_html(json.loads(sheet['worksheet_json']))
-                + '<section class="card waiting"><div class="spinner"></div><h2>채점 중이에요</h2>'
-                '<p class="muted">사진이 저장됐어요. 나중에 이 주소로 다시 들어와도 결과를 볼 수 있어요.</p>'
+                + f'<section class="card waiting"><div class="spinner"></div><h2>{title}</h2>'
+                '<p class="muted">사진을 잘 받았어요. 나중에 이 주소로 다시 들어와도 결과를 볼 수 있어요.</p>'
                 f'<a class="secondary" href="{root}/worksheet/{sheet_id}">채점 상태 새로 확인</a></section>')
     if submission and submission['status'] == 'done':
         result = json.loads(sheet['feedback_json'])
+        worksheet = json.loads(sheet['worksheet_json'])
         objective = []
         for index, item in enumerate(result['objective'], 1):
             selected = item['selected']
             status = ('맞았어요' if item['correct'] else '다시 확인해요') if selected else '답을 읽지 못했어요'
             picked = f' 내 답 {selected}번.' if selected else ''
             answer = '' if item['correct'] else f' 정답 {item["answer"]}번. {html.escape(item["explanation"])}'
+            if item.get('correction'):
+                status = '정답 인정'
+                answer = f'<br>{html.escape(item["correction"]["reason"])}'
             badge = '' if item['correct'] else ' warn'
-            objective.append(f'<div class="history"><p><strong>{index}번</strong>{picked}{answer}</p>'
+            prompt = html.escape(worksheet['questions'][index - 1]['prompt'])
+            objective.append(f'<div class="history"><p><strong>{index}번</strong> {prompt}<br>{picked}{answer}</p>'
                              f'<span class="badge{badge}">{status}</span></div>')
         first = html.escape(result['first_summary'] or '사진에서 요약을 확인하지 못했어요.')
         hint = html.escape(result['summary_feedback'])
         initial_score = result.get('initial_score')
         score = f'<span class="badge">{initial_score}점</span>' if parent and initial_score is not None else ''
         initial_edit = summary_edit_html(result['first_summary'] or '', result.get('initial_edits'))
-        initial_chat = panel(student, sheet_id) if not parent and (initial_score or 0) >= SUMMARY_PASS_SCORE else ''
+        summary_corrected = any(item['target'] == 'summary' for item in result.get('corrections', []))
+        corrected = '<span class="badge">대화 후 요약 통과</span>' if summary_corrected else ''
+        chat = (f'<section id="reading-discussion" class="card">{panel(student, sheet_id)}</section>'
+                if not parent else '')
         correct = sum(item['correct'] for item in result['objective'])
-        return (passage_html(json.loads(sheet['worksheet_json']))
+        return (passage_html(worksheet)
                 + f'<section class="score"><strong>{correct}/{len(objective)}</strong><p>객관식 채점 결과</p></section>'
                 '<section class="card"><h2>객관식 결과</h2>' + ''.join(objective) + '</section>'
                 f'<section class="card"><div class="question-title"><h2>종이에 쓴 첫 요약</h2>{score}</div><p>{first}</p>'
-                f'<h2>피드백</h2><p>{hint}</p>{initial_edit}{initial_chat}</section>'
+                f'<h2>피드백</h2><p>{hint}</p>{initial_edit}{corrected}</section>' + chat
                 + (parent_summary_html(result) if parent else final_summary_html(root, sheet_id, result)))
     if parent:
         return '<section class="card"><p class="muted">아직 채점 결과가 없어요.</p></section>'

@@ -16,8 +16,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from reading_codex import invoke_codex, reading_model_settings
-from reading_rubric import RUBRIC, RUBRIC_RULES, audit_worksheet, validate_rubric
+from reading_rubric import RUBRIC, RUBRIC_RULES, audit_worksheet, validate_rubric, verify_objective_answers
 from reading_sources import DB, KST, SOURCES
+from student_feedback import STUDENT_FEEDBACK_TONE
+from worksheet_qr import TUTOR_BASE_URL, WORKSHEET_BOTTOM_MARGIN, draw_worksheet_qr
 
 RULES = Path(__file__).with_name('reading_worksheet.md')
 sys.path.insert(0, str(RULES.parent / '.deps'))
@@ -47,7 +49,7 @@ STRING = {'type': 'string'}
 INTEGER = {'type': 'integer'}
 QUESTION = object_schema({
     'prompt': STRING, 'choices': {'type': 'array', 'items': STRING},
-    'answer': INTEGER, 'evidence_paragraph': INTEGER, 'evidence_quote': STRING,
+    'correct_choice': STRING, 'evidence_paragraph': INTEGER, 'evidence_quote': STRING,
     'explanation': STRING,
 })
 SCHEMA = object_schema({'worksheet': {'anyOf': [
@@ -91,6 +93,13 @@ def initialize(connection):
             photos_json TEXT NOT NULL,
             error TEXT
         );
+        CREATE TABLE IF NOT EXISTS reading_notifications (
+            sheet_id TEXT PRIMARY KEY,
+            student TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS reading_discussions (
             seq INTEGER PRIMARY KEY,
             student TEXT NOT NULL,
@@ -100,11 +109,14 @@ def initialize(connection):
             status TEXT NOT NULL,
             reply TEXT,
             error TEXT,
+            language_note TEXT,
             UNIQUE (student, sheet_id, id)
         );
     """)
     with connection:
         connection.execute('BEGIN IMMEDIATE')
+        if not any(column[1] == 'language_note' for column in connection.execute('PRAGMA table_info(reading_discussions)')):
+            connection.execute('ALTER TABLE reading_discussions ADD COLUMN language_note TEXT')
         ddl, = connection.execute(
             "SELECT sql FROM sqlite_master WHERE name='reading_worksheets'"
         ).fetchone()
@@ -197,19 +209,24 @@ def validate_worksheet(sheet, candidates, span):
         raise ValueError('학습지 제목 또는 요약 기준이 비어 있습니다.')
     if sheet['questions'][0]['prompt'].strip() == sheet['questions'][1]['prompt'].strip():
         raise ValueError('객관식 두 문항이 중복됐습니다.')
+    questions = []
     for question in sheet['questions']:
         choices = [choice.strip() for choice in question['choices']]
+        correct_choice = question['correct_choice'].strip()
         evidence = question['evidence_paragraph']
         quote = question['evidence_quote'].strip()
         if (len(choices) != 4 or len(set(choices)) != 4 or not all(choices)
-                or not 1 <= question['answer'] <= 4
+                or correct_choice not in choices
                 or not all(question[field].strip() for field in ('prompt', 'explanation'))
                 or not first <= evidence <= last or not quote
                 or quote not in paragraphs[evidence - 1]):
             raise ValueError('객관식 보기, 정답 또는 원문 근거가 올바르지 않습니다.')
+        question = {key: value for key, value in question.items() if key != 'correct_choice'}
+        questions.append({**question, 'choices': choices, 'answer': choices.index(correct_choice) + 1})
     selected = paragraphs[first - 1:last]
     validate_rubric(sheet['summary_rubric'], selected)
-    return {**sheet, 'article_title': article['title'], 'url': article['url'], 'paragraphs': selected}
+    return {**sheet, 'article_title': article['title'], 'url': article['url'],
+            'paragraphs': selected, 'questions': questions}
 
 
 def generate_worksheet(connection, db, student, study_date, session_path):
@@ -217,7 +234,7 @@ def generate_worksheet(connection, db, student, study_date, session_path):
     settings = reading_model_settings(db, student)
     candidates = candidate_articles(connection, db, student, profile)
     history = recent_history(connection, student, study_date)
-    instructions = RULES.read_text(encoding='utf-8') + '\n' + RUBRIC_RULES
+    instructions = RULES.read_text(encoding='utf-8') + '\n' + STUDENT_FEEDBACK_TONE + RUBRIC_RULES
     last_issue = '현재 읽기 설정에 맞는 기사 후보가 없습니다.'
     for _ in range(3):
         batch = [article for article in (next(candidates, None) for _ in range(3)) if article]
@@ -232,6 +249,7 @@ def generate_worksheet(connection, db, student, study_date, session_path):
         if result is not None:
             try:
                 worksheet = validate_worksheet(result, batch, profile['span'])
+                verify_objective_answers(worksheet, settings=settings)
                 audit_worksheet(worksheet, session_path, settings=settings)
                 return {
                     **worksheet,
@@ -242,10 +260,7 @@ def generate_worksheet(connection, db, student, study_date, session_path):
     raise ValueError(last_issue)
 
 
-def worksheet_pdf(worksheet, student, sheet_id, study_date, base_url=''):
-    from reportlab.graphics import renderPDF
-    from reportlab.graphics.barcode.qr import QrCodeWidget
-    from reportlab.graphics.shapes import Drawing
+def worksheet_pdf(worksheet, student, sheet_id, study_date, base_url=TUTOR_BASE_URL):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
@@ -264,13 +279,17 @@ def worksheet_pdf(worksheet, student, sheet_id, study_date, base_url=''):
                               spaceAfter=6, textColor=colors.HexColor('#172333'))
 
     output = io.BytesIO()
-    doc = SimpleDocTemplate(output, pagesize=A4, topMargin=88, bottomMargin=50,
+    doc = SimpleDocTemplate(output, pagesize=A4, topMargin=100, bottomMargin=WORKSHEET_BOTTOM_MARGIN,
                             leftMargin=43, rightMargin=43, title=worksheet['title'])
     body, heading, question, note = (
         style('body', 10.7, 15), style('title', 21, 26, True),
         style('question', 10.7, 15, True), style('note', 8.5, 11),
     )
-    story = [Paragraph(html.escape(worksheet['title']), heading)]
+    title = Paragraph(html.escape(worksheet['title']), heading)
+    title_x = 43
+    _, title_height = title.wrap(doc.width - 104, A4[1])
+    doc.topMargin = max(doc.topMargin, title_height + 49)
+    story = []
     for number, paragraph in enumerate(worksheet['paragraphs'], worksheet['first']):
         story.append(Paragraph(f'{number}. {html.escape(paragraph)}', body))
     story.append(Spacer(1, 5))
@@ -296,23 +315,20 @@ def worksheet_pdf(worksheet, student, sheet_id, study_date, base_url=''):
         *[Paragraph('_______________________________________________________________', body) for _ in range(3)],
     ]))
 
+    code = f"{(base_url or TUTOR_BASE_URL).rstrip('/')}/{student}/reading/worksheet/{sheet_id}"
+
     def frame(canvas, document):
         width, height = A4
         canvas.setStrokeColor(colors.HexColor('#a8b6bf'))
-        canvas.line(43, height - 77, width - 43, height - 77)
-        canvas.line(43, 37, width - 43, 37)
-        canvas.setFont('ReadingBold', 11)
-        canvas.drawString(43, height - 45, f'읽기 학습지  ·  {study_date}')
-        code = f'{base_url.rstrip("/")}/{student}/reading/worksheet/{sheet_id}' if base_url else sheet_id
-        size = 51
-        drawing = Drawing(size, size)
-        drawing.add(QrCodeWidget(code, barWidth=size, barHeight=size, barBorder=4))
-        renderPDF.draw(drawing, canvas, width - 99, height - 65)
+        canvas.line(43, height - doc.topMargin + 6, width - 43, height - doc.topMargin + 6)
+        canvas.setFont('ReadingBold', 9)
+        canvas.drawString(43, height - 28, f'읽기 학습지  ·  {study_date}')
+        title.drawOn(canvas, title_x, height - 37 - title_height)
+        draw_worksheet_qr(canvas, code, sheet_id, 'ReadingGothic')
         canvas.setFont('ReadingGothic', 8)
-        canvas.drawCentredString(width - 73.5, height - 71, sheet_id)
         canvas.drawRightString(width - 43, 23, str(document.page))
-        canvas.drawString(43, 23, SOURCE_NAMES[worksheet['source']])
-        canvas.linkURL(worksheet['url'], (43, 20, 120, 33), relative=0, thickness=0)
+        canvas.drawString(133, 23, SOURCE_NAMES[worksheet['source']])
+        canvas.linkURL(worksheet['url'], (133, 20, 210, 33), relative=0, thickness=0)
 
     doc.build(story, onFirstPage=frame, onLaterPages=frame)
     return output.getvalue()
@@ -356,8 +372,8 @@ def issue(connection, db, student, study_date, base_url, force_new=False):
         return path
 
 
-def reading_history_html(rows, root):
-    badges = {'pending': ('채점 대기', 'neutral'), 'working': ('채점 중', 'neutral'),
+def reading_history_html(rows, root, pdf_ids):
+    badges = {'preparing': ('사진 준비 중', 'neutral'), 'pending': ('채점 대기', 'neutral'), 'working': ('채점 중', 'neutral'),
               'error': ('채점 오류', 'warn'), 'issued': ('풀이 전', 'neutral')}
     items = []
     for sheet in rows:
@@ -382,28 +398,58 @@ def reading_history_html(rows, root):
                 label, shade = ('학습 완료', '') if sheet['final_summary'] else ('최종 요약 쓰기', 'warn')
         else:
             label, shade = badges.get(sheet['status'], badges['issued'])
+        title = html.escape(sheet['title'])
+        pdf = (f'<a class="reading-pdf-link" href="{root}/pdf/{sheet["id"]}" '
+               f'aria-label="{title} 학습지 PDF" target="_blank" rel="noopener">PDF ↗</a>'
+               if sheet['id'] in pdf_ids else '')
         items.append(
-            f'<a class="history" href="{root}/worksheet/{sheet["id"]}">'
-            f'<div><strong>{html.escape(sheet["title"])}</strong>'
-            f'<span class="muted">{sheet["study_date"]}</span></div>'
-            f'<span class="badge {shade}">{label}</span></a>'
+            f'<div class="reading-history-row"><a class="history" href="{root}/worksheet/{sheet["id"]}">'
+            f'<div><strong>{title}</strong><span class="muted">{sheet["study_date"]}</span></div>'
+            f'<span class="badge {shade}">{label}</span></a>{pdf}</div>'
         )
     entries = ''.join(items) or '<p class="muted empty">아직 학습 기록이 없어요.</p>'
     return '<div class="section-heading"><h2>학습 기록</h2></div><section class="card" id="history">' + entries + '</section>'
+
+
+def submitted_photo_paths(db, student, submission):
+    if not submission:
+        return []
+    directory = (pdf_path(db, student, submission['sheet_id']).parent / 'photos' / submission['sheet_id']).resolve()
+    photos = []
+    for name in json.loads(submission['photos_json']):
+        path = (db.parent / name).resolve()
+        photos.append(path if path.is_relative_to(directory) and path.is_file() else None)
+    return photos
+
+
+def submitted_photos_html(root, sheet_id, photos):
+    links = [
+        f'<a data-photo-index="{index - 1}" href="{root}/photo/{sheet_id}/{index}" target="_blank" rel="noopener">'
+        f'<img loading="lazy" class="detail-photo" src="{root}/thumb/{sheet_id}/{index}" alt="학습 사진 {index}"></a>'
+        for index, path in enumerate(photos, 1) if path is not None
+    ]
+    if not links:
+        return ''
+    return (f'<section class="card"><h3>올린 사진 {len(links)}장</h3>'
+            f'<div class="photos-list">{"".join(links)}</div></section>')
 
 
 def get_reading_page(path, db=DB):
     from reading_discussion import panel
     from reading_submission import get_submission, submission_html
 
-    match = re.fullmatch(rf'(/result)?/({STUDENT_ID})/reading(?:/(worksheet|pdf)/({SHEET_ID}))?', canonical_reading_path(path))
+    match = re.fullmatch(
+        rf'(/result)?/({STUDENT_ID})/reading(?:/(worksheet|pdf|photo|thumb)/({SHEET_ID})(?:/([1-4]))?)?',
+        canonical_reading_path(path),
+    )
     if not match:
         return None
-    parent_prefix, student, action, sheet_id = match.groups()
-    parent = bool(parent_prefix)
-    if parent and action == 'pdf':
+    parent_prefix, student, action, sheet_id, photo_number = match.groups()
+    if (action in ('photo', 'thumb')) != bool(photo_number):
         return b'', 'text/plain', 404
+    parent = bool(parent_prefix)
     history = []
+    language_notes = []
     with closing(connect(db)) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         sheet = latest_worksheet(connection, student, sheet_id) if 'reading_worksheets' in tables else None
@@ -411,6 +457,11 @@ def get_reading_page(path, db=DB):
         discussion = (parent and sheet and 'reading_discussions' in tables and connection.execute(
             'SELECT 1 FROM reading_discussions WHERE student=? AND sheet_id=? LIMIT 1', (student, sheet['id'])
         ).fetchone())
+        if action == 'worksheet' and discussion:
+            language_notes = connection.execute(
+                'SELECT language_note FROM reading_discussions WHERE student=? AND sheet_id=? AND language_note IS NOT NULL ORDER BY seq',
+                (student, sheet['id']),
+            ).fetchall()
         if not action and sheet:
             history = connection.execute("""
                 SELECT w.id, w.study_date, json_extract(w.worksheet_json, '$.title') AS title,
@@ -424,8 +475,26 @@ def get_reading_page(path, db=DB):
                 FROM reading_worksheets w LEFT JOIN reading_submissions s ON s.sheet_id = w.id
                 WHERE w.student = ? ORDER BY w.study_date DESC, w.rowid DESC
             """, (student,)).fetchall()
-    if action == 'pdf' and sheet:
-        return pdf_path(db, student, sheet['id']).read_bytes(), 'application/pdf', 200
+    if action in ('photo', 'thumb'):
+        photos = submitted_photo_paths(db, student, submission)
+        index = int(photo_number) - 1
+        if index < len(photos) and (photo := photos[index]) is not None:
+            if action == 'thumb':
+                thumb = photo.with_name(f'thumb-{photo.name}')
+                if thumb.is_file():
+                    photo = thumb
+            try:
+                return photo.read_bytes(), 'image/jpeg', 200
+            except FileNotFoundError:
+                pass
+        return b'', 'text/plain', 404
+    if action == 'pdf':
+        if sheet:
+            try:
+                return pdf_path(db, student, sheet_id).read_bytes(), 'application/pdf', 200
+            except FileNotFoundError:
+                pass
+        return b'', 'text/plain', 404
     status = 404 if action and not sheet else 200
     root = f'{parent_prefix or ""}/{student}/reading'
     refresh = ''
@@ -435,33 +504,43 @@ def get_reading_page(path, db=DB):
         record_url = f'{root}/worksheet/{identifier}'
     if action:
         back = '학습 기록' if parent else '학습 홈'
-        navigation = f'<div class="detail-nav"><a class="back" href="{root}">← {back}</a></div>'
+        pdf = (f'<a class="reading-pdf-link" href="{root}/pdf/{identifier}" target="_blank" '
+               'rel="noopener">학습지 PDF 원본 ↗</a>'
+               if sheet and pdf_path(db, student, identifier).is_file() else '')
+        navigation = f'<div class="detail-nav"><a class="back" href="{root}">← {back}</a>{pdf}</div>'
         if sheet:
             main_content = navigation + f'<h1>{title}</h1>' + submission_html(student, sheet, submission, parent=parent)
+            if language_notes:
+                quotes = ''.join(f'<li>“{html.escape(row[0])}”</li>' for row in language_notes)
+                main_content += f'<section class="card"><h2>대화에서 짚은 표현</h2><ul class="steps">{quotes}</ul></section>'
+            main_content += submitted_photos_html(root, identifier, submitted_photo_paths(db, student, submission))
             if discussion:
                 main_content += f'<section class="card">{panel(student, identifier, readonly=True)}</section>'
             final_status = json.loads(sheet['feedback_json'] or '{}').get('final_feedback_status')
-            if (submission and submission['status'] in ('pending', 'working')
+            if (submission and submission['status'] in ('preparing', 'pending', 'working')
                     or final_status in ('pending', 'working')):
                 fragment = '#reading-passage' if not parent else ''
                 refresh = f'<meta http-equiv="refresh" content="6;url={record_url}{fragment}">'
         else:
             main_content = navigation + '<section class="card empty"><p>학습지를 찾지 못했어요.</p></section>'
-    elif parent:
-        main_content = (f'<a class="back" href="/result/{student}">← 종합 기록</a>'
-                        '<section class="hero"><h1>읽기 학습 기록</h1></section>'
-                        '<div data-model-settings></div>' + reading_history_html(history, root))
     else:
-        today = datetime.now(KST).date().isoformat()
-        if sheet and sheet['study_date'] == today:
-            today_sheet = (f'<a class="secondary" href="{root}/pdf/{identifier}" '
-                           'target="_blank" rel="noopener">오늘의 학습 ↗</a>')
+        pdf_ids = {row['id'] for row in history if pdf_path(db, student, row['id']).is_file()}
+        records = reading_history_html(history, root, pdf_ids)
+        if parent:
+            main_content = (f'<a class="back" href="/result/{student}">← 종합 기록</a>'
+                            '<section class="hero"><h1>읽기 학습 기록</h1></section>'
+                            '<div data-model-settings></div>' + records)
         else:
-            today_sheet = '<h2>오늘의 학습</h2><p class="muted">오늘 준비된 학습지가 없어요.</p>'
-        actions = f'<section class="card">{today_sheet}</section>'
-        hero = '<section class="hero"><h1>오늘도 한 걸음!</h1><p>푼 학습지 사진을 올려요.</p></section>'
-        upload = f'<section class="card" id="upload-section" data-reading-upload="{root}/upload"></section>'
-        main_content = f'<a class="back" href="/{student}">← 과목 선택</a>' + actions + hero + upload + reading_history_html(history, root)
+            today = datetime.now(KST).date().isoformat()
+            if sheet and sheet['study_date'] == today:
+                today_sheet = (f'<a class="secondary" href="{root}/pdf/{identifier}" '
+                               'target="_blank" rel="noopener">오늘의 학습 ↗</a>')
+            else:
+                today_sheet = '<h2>오늘의 학습</h2><p class="muted">오늘 준비된 학습지가 없어요.</p>'
+            actions = f'<section class="card">{today_sheet}</section>'
+            hero = '<section class="hero"><h1>오늘도 한 걸음!</h1><p>푼 학습지 사진을 올려요.</p></section>'
+            upload = f'<section class="card" id="upload-section" data-reading-upload="{root}/upload"></section>'
+            main_content = f'<a class="back" href="/{student}">← 과목 선택</a>' + actions + hero + upload + records
     page = (RULES.parent / 'static' / 'index.html').read_text(encoding='utf-8')
     page = (page.replace('오늘의 수학', '오늘의 읽기')
             .replace('<body>', '<body data-reading>')

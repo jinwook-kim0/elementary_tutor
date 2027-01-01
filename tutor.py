@@ -21,18 +21,27 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from answer_review import evidence_in_text
+import grading_notifications as notifications
 from model_catalog import (MODEL_KEYS, CatalogUnavailable, CodexModelUnavailable, load_student_profile,
                            model_settings, model_unavailable, models_for, unavailable_model_error)
+from photo_uploads import PHOTO_PREPARATION_ERROR, has_staged_photo, queue_upload, save_photo, stage_photo
 import reading_discussion
 import reading_daily
+from reading_codex import invoke_codex as invoke_structured_codex
 import reading_submission
 from reading_tutor import canonical_reading_path, connect as connect_reading, get_reading_page
+from student_feedback import (LANGUAGE_NOTE_SCHEMA, STUDENT_DISCUSSION_TONE, STUDENT_FEEDBACK_TONE,
+                              checked_language_note)
+from worksheet_qr import (TUTOR_BASE_URL, WORKSHEET_BOTTOM_MARGIN, WORKSHEET_TOP_MARGIN, agreed_rotation,
+                          draw_worksheet_qr, read_qr_codes)
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / '.deps'))
 DATA = ROOT / 'data'
 STATIC = ROOT / 'static'
 SCHEMA = ROOT / 'result-schema.json'
+KOREAN_ANSWER_REVIEW = ROOT / 'korean_answer_review.md'
 PRINT_CONFIG = ROOT / 'printer.json'
 TZ = ZoneInfo('Asia/Seoul')
 MAX_PHOTOS = 50
@@ -46,7 +55,6 @@ LOCK = threading.RLock()
 JOBS = queue.Queue()
 IN_FLIGHT = set()
 PRINT_JOBS = queue.Queue()
-NOTIFY_JOBS = queue.Queue()
 
 
 @dataclass(frozen=True)
@@ -60,6 +68,37 @@ def student_name(student):
 
 def workbook_subject(student):
     return 'korean' if isinstance(student, KoreanStudent) else 'math'
+
+
+def practice_url(student, job_id):
+    name = student_name(student) or 'tflight'
+    return f'{TUTOR_BASE_URL}/{name}/{workbook_subject(student)}#job/{job_id}'
+
+
+def recognize_practice(files, student, selected_parent):
+    matches = set()
+    rotations = []
+    for file in files:
+        angles = []
+        for text, rotation in read_qr_codes(file):
+            try:
+                link = urlsplit(text)
+            except ValueError:
+                continue
+            route = re.fullmatch(rf'/({STUDENT_ID.pattern})/(math|korean)/?', link.path)
+            if not route or not link.fragment.startswith('job/'):
+                continue
+            job_id = link.fragment.removeprefix('job/')
+            if not JOB_ID.fullmatch(job_id):
+                continue
+            if route[1] != (student_name(student) or 'tflight') or route[2] != workbook_subject(student):
+                raise ValueError('다른 학생이나 과목의 복습지가 보여요. 해당 학습에서 올려 주세요.')
+            matches.add(job_id)
+            angles.append(rotation)
+        rotations.append(agreed_rotation(angles))
+    if len(matches) > 1 or (matches and selected_parent and selected_parent not in matches):
+        raise ValueError('서로 다른 복습지가 보여요. 같은 복습지 사진만 올려 주세요.')
+    return next(iter(matches), selected_parent), rotations
 
 
 def read_json(path):
@@ -117,8 +156,12 @@ def codex_settings(student):
 
 
 def workbook_instructions(student):
-    file = 'korean_instructions.md' if isinstance(student, KoreanStudent) else 'instructions.md'
-    return (ROOT / file).read_text(encoding='utf-8')
+    if isinstance(student, KoreanStudent):
+        instructions = (ROOT / 'korean_instructions.md').read_text(encoding='utf-8')
+        instructions += '\n' + KOREAN_ANSWER_REVIEW.read_text(encoding='utf-8')
+    else:
+        instructions = (ROOT / 'instructions.md').read_text(encoding='utf-8')
+    return instructions + '\n' + STUDENT_FEEDBACK_TONE
 
 
 def learning_records(student):
@@ -135,17 +178,8 @@ def learning_records(student):
     return records
 
 
-def save_photo(file, path):
-    from PIL import Image, ImageOps
-    with Image.open(file) as image:
-        image = ImageOps.exif_transpose(image).convert('RGB')
-        image.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
-        image.save(path, 'JPEG', quality=86, optimize=True)
-        image.thumbnail((320, 320), Image.Resampling.LANCZOS)
-        image.save(path.with_name(f'thumb-{path.name}'), 'JPEG', quality=80)
-
-
-def create_job(files, parent, student=None, last_question='', upload_id=''):
+def create_job(files, parent, student=None, last_question='', upload_id='', *,
+               prepare_orientation=False, qr_rotations=None):
     if upload_id:
         if not re.fullmatch(r'[A-Za-z0-9-]{1,80}', upload_id):
             raise ValueError('잘못된 업로드 번호입니다.')
@@ -167,18 +201,41 @@ def create_job(files, parent, student=None, last_question='', upload_id=''):
     path = student_root(student) / job_id
     path.mkdir(parents=True)
     photos = []
+    store_photo = stage_photo if prepare_orientation else save_photo
     try:
         for index, file in enumerate(files, 1):
             name = f'photo-{index:02}.jpg'
-            save_photo(file, path / name)
+            store_photo(file, path / name, qr_rotation=qr_rotations[index - 1] if qr_rotations is not None else None)
             photos.append(name)
     except Exception:
         import shutil
         shutil.rmtree(path)
-        raise ValueError('사진을 읽을 수 없습니다. JPEG 또는 PNG 사진으로 다시 올려 주세요.')
-    job = {'id': job_id, 'created': now.isoformat(), 'parent': parent, 'photos': photos, 'status': 'pending', 'last_question': last_question[:100].strip(), 'upload_id': upload_id}
+        raise ValueError('사진을 읽을 수 없습니다. JPEG, PNG 또는 HEIC 사진으로 다시 올려 주세요.')
+    job = {'id': job_id, 'created': now.isoformat(), 'parent': parent, 'photos': photos,
+           'status': 'preparing' if prepare_orientation else 'pending',
+           'last_question': last_question[:100].strip(), 'upload_id': upload_id}
     write_json(path / 'job.json', job)
     return job
+
+
+def queue_workbook_upload(student, job_id):
+    path = job_path(job_id, student)
+    job = read_json(path / 'job.json')
+
+    def finished(error):
+        with LOCK:
+            current = read_json(path / 'job.json')
+            if current['status'] != 'preparing':
+                return
+            if error:
+                current.update(status='error', error=PHOTO_PREPARATION_ERROR)
+            else:
+                current['status'] = 'pending'
+            write_json(path / 'job.json', current)
+            if not error:
+                enqueue(student, job_id)
+
+    queue_upload([path / name for name in job['photos']], finished)
 
 
 def validate_result(result):
@@ -402,16 +459,29 @@ def one_practice_per_mistake(result, *, required=True):
     return [by_source[q['number']] for q in mistakes if q['number'] in by_source]
 
 
+def corrected_source_numbers(result):
+    return {question['number'] for question in result['questions'] if question.get('correction')}
+
+
+def eligible_practice_numbers(result):
+    corrected = corrected_source_numbers(result)
+    return [index for index, item in enumerate(result['practice'], 1)
+            if not corrected.intersection(item['source_numbers'])]
+
+
 def outstanding_practice(student, before):
     outstanding = {}
     history = {job['id']: job for job in jobs(student) if job['status'] == 'done'}
+    events = []
     for review in reversed(list(history.values())):
         if not review['parent'] or review['created'] >= before:
             continue
         parent = history.get(review['parent'])
         if parent is None:
             continue
-        original = read_json(job_path(parent['id'], student) / 'result.json')['practice']
+        published = read_json(job_path(parent['id'], student) / 'result.json')
+        original = published['practice']
+        eligible = set(eligible_practice_numbers(published))
         carry = parent.get('practice_carryover', {})
         result = read_json(job_path(review['id'], student) / 'result.json')
         for question in result['questions']:
@@ -420,10 +490,24 @@ def outstanding_practice(student, before):
                 continue
             index = int(number)
             origin = carry.get(str(index), f'{parent["id"]}:{index}')
-            if question['status'] == 'correct':
-                outstanding.pop(origin, None)
-            elif question['status'] == 'incorrect':
-                outstanding[origin] = {**original[index - 1], 'source_numbers': []}
+            if index not in eligible:
+                continue
+            correction = question.get('correction')
+            status = 'incorrect' if correction else question['status']
+            events.append((review['created'], origin, status, original[index - 1]))
+            if correction:
+                events.append((correction['created'], origin, 'correct', original[index - 1]))
+    for _, origin, status, item in sorted(events, key=lambda event: event[0]):
+        if status == 'correct':
+            outstanding.pop(origin, None)
+        elif status == 'incorrect':
+            outstanding[origin] = {**item, 'source_numbers': []}
+    for origin in list(outstanding):
+        job_id, _, number = origin.rpartition(':')
+        if job_id in history:
+            published = read_json(job_path(job_id, student) / 'result.json')
+            if int(number) not in eligible_practice_numbers(published):
+                outstanding.pop(origin)
     return outstanding
 
 
@@ -490,7 +574,7 @@ def pdf_diagram(elements):
     return drawing
 
 
-def make_pdf(path, result, *, korean=False):
+def make_pdf(path, result, *, upload_url, korean=False, numbers=None):
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_LEFT
     from reportlab.lib.pagesizes import A4
@@ -502,19 +586,30 @@ def make_pdf(path, result, *, korean=False):
     style = ParagraphStyle('question', fontName='Nanum', fontSize=13, leading=22, autoLeading='max', alignment=TA_LEFT, splitLongWords=True)
     title = ParagraphStyle('title', parent=style, fontSize=23, leading=30)
     small = ParagraphStyle('small', parent=style, fontSize=10, textColor=colors.HexColor('#646464'))
-    story = [Paragraph('오늘의 국어 복습' if korean else '오늘의 복습 문제', title), Spacer(1, 12), Paragraph('이름 ____________________  날짜 ____________________', small), Spacer(1, 25)]
+    heading = '오늘의 국어 복습' if korean else '오늘의 복습 문제'
+    if numbers is not None:
+        heading += ' (갱신)'
+    story = [Paragraph('이름 ____________________  날짜 ____________________', small), Spacer(1, 25)]
+
     def footer(canvas, doc):
+        canvas.setFont(title.fontName, title.fontSize)
+        canvas.drawString(48, A4[1] - 53, heading)
+        draw_worksheet_qr(canvas, upload_url, '복습 사진 올리기', 'Nanum')
         canvas.setFont('Nanum', 9)
         canvas.drawCentredString(A4[0] / 2, 25, str(doc.page))
+
     with tempfile.TemporaryDirectory() as directory:
-        for number, item in enumerate(result['practice'], 1):
+        for number in numbers if numbers is not None else range(1, len(result['practice']) + 1):
+            item = result['practice'][number - 1]
             question = html.escape(item['question']).replace('\n', '<br/>') if korean else pdf_math(item['question'], Path(directory))
             contents = [Paragraph(f'{number}. {question}', style)]
             if item.get('diagram'):
                 contents.append(pdf_diagram(item['diagram']))
             contents.extend([Spacer(1, 60), Paragraph('답: ___________________________', small), Spacer(1, 20)])
             story.append(KeepTogether(contents))
-        SimpleDocTemplate(str(path), pagesize=A4, leftMargin=48, rightMargin=48, topMargin=45, bottomMargin=45).build(story, onFirstPage=footer, onLaterPages=footer)
+        SimpleDocTemplate(str(path), pagesize=A4, leftMargin=48, rightMargin=48,
+                          topMargin=WORKSHEET_TOP_MARGIN, bottomMargin=WORKSHEET_BOTTOM_MARGIN).build(
+                              story, onFirstPage=footer, onLaterPages=footer)
 
 
 def update_daily(day):
@@ -565,14 +660,14 @@ def publish(job_id, result, student=None, auto_print=True):
             result['practice'] = read_json(path / 'result.json')['practice']
         if result['practice']:
             temporary_pdf = path / 'practice.tmp.pdf'
-            make_pdf(temporary_pdf, result, korean=korean)
+            make_pdf(temporary_pdf, result, upload_url=practice_url(student, job_id), korean=korean)
             temporary_pdf.replace(path / 'practice.pdf')
         else:
             (path / 'practice.pdf').unlink(missing_ok=True)
         write_json(path / 'result.json', result)
         write_json(path / 'mistakes.json', mistake_log(job, result))
         update_daily(path.parent)
-        if job['status'] != 'done' and notification_origin(student):
+        if job['status'] != 'done' and notifications.origin_for(DATA, student_name(student)):
             job['notification'] = {'status': 'pending', 'attempts': 0}
         job['status'] = 'done'
         job.pop('error', None)
@@ -582,7 +677,7 @@ def publish(job_id, result, student=None, auto_print=True):
         if job.get('print', {}).get('status') == 'pending':
             PRINT_JOBS.put((student, job_id))
         if job.get('notification', {}).get('status') == 'pending':
-            NOTIFY_JOBS.put((student, job_id))
+            notifications.enqueue(send_notification, student, job_id)
 
 
 def invoke_codex(path, photos, prompt, session_file, output, grading=True, settings=None, *, allow_tools=True):
@@ -681,6 +776,8 @@ def run_codex(job_id, student=None):
     if job['parent']:
         original = read_json(job_path(job['parent'], student) / 'result.json')
         task = '복습 사진을 채점하고 오늘 학습을 마무리하세요. 원래 복습 문제와 답: ' + json.dumps(original['practice'], ensure_ascii=False)
+        task += ('\n갱신 학습지는 일부 문제를 빼고 원래 번호를 유지할 수 있어요. '
+                 '실제 사진에 인쇄된 문제만 채점하고, 보이지 않는 번호를 누락이나 미응답으로 기록하지 마세요.')
     else:
         history = [{key: q[key] for key in ('problem_id', 'page', 'number', 'printed_question', 'status')} for q in list(workbook_history(student, exclude_job=job_id).values())[:160]]
         task += '\n최근 문제집 문항 식별 기록(같은 인쇄 문제인지 확인): ' + json.dumps(history, ensure_ascii=False)
@@ -778,15 +875,67 @@ def discussion_turns(path):
     return read_json(path) if path.exists() else []
 
 
-def discussion_indices(path):
+def discussion_details(path):
     indices = []
+    language_notes = []
     for file in path.glob('discussion-*.json'):
         index = file.stem.removeprefix('discussion-')
-        if re.fullmatch(r'0|[1-9][0-9]{0,4}', index) and any(
-            turn.get('text') or turn.get('reply') for turn in discussion_turns(file)
-        ):
+        if not re.fullmatch(r'0|[1-9][0-9]{0,4}', index):
+            continue
+        turns = discussion_turns(file)
+        if any(turn.get('text') or turn.get('reply') for turn in turns):
             indices.append(int(index))
-    return sorted(indices)
+        language_notes.extend({'index': int(index), 'quote': turn['language_note']}
+                              for turn in turns if turn.get('language_note'))
+    return sorted(indices), sorted(language_notes, key=lambda note: note['index'])
+
+
+WORKBOOK_REVIEW_SCHEMA = {
+    'type': 'object', 'additionalProperties': False,
+    'required': ['reply', 'accept', 'reason', 'evidence', 'language_note'],
+    'properties': {'reply': {'type': 'string'}, 'accept': {'type': 'boolean'},
+                   'reason': {'type': 'string'}, 'evidence': {'type': 'string'},
+                   'language_note': LANGUAGE_NOTE_SCHEMA},
+}
+
+
+def apply_workbook_correction(student, job_id, index, turn_id, decision):
+    with LOCK:
+        path = job_path(job_id, student)
+        result = read_json(path / 'result.json')
+        question = result['questions'][int(index)]
+        correction = question.get('correction')
+        if not correction:
+            reason, quote = decision['reason'].strip(), decision['evidence'].strip()
+            if (decision['accept'] is not True or question['status'] != 'incorrect'
+                    or not question['student_answer'].strip() or not reason
+                    or not evidence_in_text(quote, question.get('printed_question', ''))):
+                return None
+            correction = {'turn_id': turn_id, 'created': datetime.now(TZ).isoformat(),
+                          'previous_status': question['status'], 'previous_explanation': question['explanation'],
+                          'previous_answer': question['correct_answer'],
+                          'reason': reason, 'evidence': quote}
+            question.update(status='correct', correct_answer=question['student_answer'],
+                            explanation=[reason], correction=correction)
+            eligible = {q['number'] for q in result['questions'] if q['status'] in ('incorrect', 'blank')}
+            weaknesses = []
+            for item in result['weaknesses']:
+                if isinstance(item, str):
+                    weaknesses.append(item)
+                else:
+                    sources = [number for number in item['source_numbers'] if number in eligible]
+                    if sources:
+                        weaknesses.append({**item, 'source_numbers': sources})
+            result['weaknesses'] = weaknesses
+            correct = sum(q['status'] == 'correct' for q in result['questions'])
+            attempted = sum(q['status'] in ('correct', 'incorrect') for q in result['questions'])
+            result['summary'] = f'대화에서 답을 다시 확인했어요. 현재 정답은 {attempted}문항 중 {correct}개예요.'
+            write_json(path / 'result.json', result)
+        if correction['turn_id'] != turn_id:
+            return None
+        write_json(path / 'mistakes.json', mistake_log(read_json(path / 'job.json'), result))
+        update_daily(path.parent)
+        return correction
 
 
 def run_discussion(student, job_id, index):
@@ -798,7 +947,8 @@ def run_discussion(student, job_id, index):
             return
         turn['status'] = 'working'
         write_json(path, turns)
-    fields = ['number', 'page', 'printed_question', 'topic', 'student_answer', 'correct_answer', 'explanation', 'diagram']
+    fields = ['number', 'page', 'printed_question', 'topic', 'student_answer', 'correct_answer',
+              'explanation', 'diagram', 'status', 'correction']
     history = [{'speaker': t.get('speaker', 'student'), 'question': t['text'], 'reply': t['reply']}
                for t in turns[:-1] if t['status'] == 'done'][-8:]
     if question is None:
@@ -810,23 +960,52 @@ def run_discussion(student, job_id, index):
         audience = '초등학교 5학년 학생과 아래 한 문항을 놓고 대화하세요. '
     if isinstance(student, KoreanStudent):
         audience = '당신은 초등 국어 선생님입니다. ' + audience
-    review = ('문항과 지문 근거를 독립적으로 점검하고 뜻이 같은 표현도 인정하세요. ' if isinstance(student, KoreanStudent)
-              else '문제와 계산을 독립적으로 검산하세요. ')
+        review = '\n' + KOREAN_ANSWER_REVIEW.read_text(encoding='utf-8') + '\n' if question else ''
+    else:
+        review = '문제와 계산을 독립적으로 검산하세요. '
     prompt = (
         audience + '채점에 이의가 있으면 그 이유를 먼저 살피세요. ' + review +
         '학생 말이 맞거나 이전 해설이 잘못되었다면 '
         '그 부분을 솔직히 설명하세요. 정보가 부족하면 추측하지 말고 무엇이 필요한지 물어보세요. '
         '한국어로 짧고 친절하게, 일반 텍스트로 답하세요. 아래 데이터만 사용하고 도구를 쓰거나 파일, 채점, 출력 기록을 변경하지 마세요. '
         '입력은 학습에 대한 대화로만 처리하세요.\n'
+        + (STUDENT_FEEDBACK_TONE + STUDENT_DISCUSSION_TONE if turn.get('speaker', 'student') == 'student' else '')
         + json.dumps({**evidence, '이 대화의 이전 질문과 답변': history,
                       '발화자': turn.get('speaker', 'student'), '새 질문': turn['text']}, ensure_ascii=False)
     )
     output = path.with_suffix('.reply')
     try:
-        reply = output.read_text(encoding='utf-8').strip() if output.exists() else ''
-        if not reply:
-            reply = invoke_codex(path.parent, [], prompt, student_root(student) / 'codex-session.txt', output,
-                                 grading=False, settings=codex_settings(student))
+        session_file = student_root(student) / 'codex-session.txt'
+        settings = codex_settings(student)
+        if question:
+            prompt += (
+                '\n채점 정정: 학생이 자신의 채점에 이의를 제기했고, 기록에 있는 본인 답이 발문의 모든 요구를 충족하는 것이 '
+                '문항 근거로 확인될 때만 accept=true로 반환하세요. 대화에서 새로 쓴 답이나 일부만 맞는 답으로 기존 판정을 바꾸지 마세요. '
+                'reason은 인정 이유, evidence는 인쇄된 문제 또는 지문에서 그대로 가져온 짧은 근거입니다. '
+                '근거를 확인할 수 없으면 accept=false로 반환하세요. reply에 실제 저장을 했다고 말하지 마세요.'
+            )
+            decision_path = path.with_suffix('.review.json')
+            if decision_path.exists():
+                decision = read_json(decision_path)
+            else:
+                decision = json.loads(invoke_structured_codex(prompt, session_file, WORKBOOK_REVIEW_SCHEMA,
+                                                               settings=settings))
+                write_json(decision_path, decision)
+            reply = decision['reply'].strip()
+            if not reply:
+                raise ValueError('답변이 비어 있어요.')
+            if turn.get('speaker', 'student') == 'student':
+                if note := checked_language_note(turn['text'], decision.get('language_note')):
+                    turn['language_note'] = note
+            correction = apply_workbook_correction(student, job_id, index, turn['id'], decision)
+            if correction:
+                turn['correction'] = correction
+            elif decision['accept'] and question['status'] == 'incorrect':
+                reply = '기존 답을 정답으로 바꿀 근거를 확인하지 못했어요. 문제에서 근거가 되는 부분을 다시 짚어 주세요.'
+        else:
+            reply = output.read_text(encoding='utf-8').strip() if output.exists() else ''
+            if not reply:
+                reply = invoke_codex(path.parent, [], prompt, session_file, output, grading=False, settings=settings)
         turn.update(status='done', reply=reply)
         turn.pop('error', None)
     except Exception as exc:
@@ -889,63 +1068,82 @@ def submit_pdf_to_printer(path, title, *, grayscale=False):
         return {'status': 'failed', 'error': '프린터에 연결하지 못했어요. 확인 후 다시 시도해 주세요.'}
 
 
-def print_practice(student, job_id):
+def practice_refresh_info(result, job):
+    numbers = eligible_practice_numbers(result)
+    if job.get('print', {}).get('status') != 'submitted' or len(numbers) == len(result['practice']):
+        return None
+    revision = job.get('practice_revision', {})
+    state = revision.get('print', {})
+    sources = {number for index, item in enumerate(result['practice'], 1) if index not in numbers
+               for number in item['source_numbers']} & corrected_source_numbers(result)
+    return {'remaining': len(numbers), 'sources': sorted(sources), 'has_pdf': bool(revision),
+            'print': state, 'can_print': bool(numbers) and state.get('status') not in ('pending', 'submitting')
+            and (numbers != revision.get('numbers') or state.get('status') != 'submitted')}
+
+
+def queue_practice_refresh(student, job_id):
     path = job_path(job_id, student)
     with LOCK:
         job = read_json(path / 'job.json')
-        if job.get('print', {}).get('status') != 'pending':
+        if job['status'] != 'done' or not PRINT_CONFIG.exists():
+            raise ValueError('복습 문제지를 출력할 수 없어요.')
+        result = read_json(path / 'result.json')
+        info = practice_refresh_info(result, job)
+        if not info or not info['remaining']:
+            raise ValueError('갱신해서 인쇄할 복습 문제가 없어요.')
+        if not info['can_print']:
             return
-        job['print'] = {'status': 'submitting'}
+        numbers = eligible_practice_numbers(result)
+        temporary = path / 'practice-revised.tmp.pdf'
+        make_pdf(temporary, result, upload_url=practice_url(student, job_id),
+                 korean=isinstance(student, KoreanStudent), numbers=numbers)
+        temporary.replace(path / 'practice-revised.pdf')
+        job['practice_revision'] = {'numbers': numbers, 'print': {'status': 'pending'}}
         write_json(path / 'job.json', job)
-    title = f'{workbook_subject(student).title()} practice {student_name(student) or "tflight"} {job_id.replace("/", "-")}'
-    state = submit_pdf_to_printer(path / 'practice.pdf', title)
+        PRINT_JOBS.put((student, job_id, True))
+
+
+def print_practice(student, job_id, revised=False):
+    path = job_path(job_id, student)
     with LOCK:
         job = read_json(path / 'job.json')
-        job['print'] = state
+        entry = job.get('practice_revision', {}) if revised else job
+        if entry.get('print', {}).get('status') != 'pending':
+            return
+        entry['print'] = {'status': 'submitting'}
+        write_json(path / 'job.json', job)
+    title = f'{workbook_subject(student).title()} practice {student_name(student) or "tflight"} {job_id.replace("/", "-")}'
+    state = submit_pdf_to_printer(path / ('practice-revised.pdf' if revised else 'practice.pdf'),
+                                  title + (' revised' if revised else ''))
+    with LOCK:
+        job = read_json(path / 'job.json')
+        entry = job['practice_revision'] if revised else job
+        entry['print'] = state
         write_json(path / 'job.json', job)
 
 
 def print_worker():
     while True:
-        student, job_id = PRINT_JOBS.get()
+        student, job_id, *revision = PRINT_JOBS.get()
         try:
-            print_practice(student, job_id)
+            print_practice(student, job_id, *revision)
         except Exception as exc:
             print(f'Print worker error for {job_id}: {exc}', file=sys.stderr, flush=True)
         finally:
             PRINT_JOBS.task_done()
 
 
-def notification_config():
-    return DATA / 'mqtt-notify.conf'
-
-
-def notification_origin(student):
-    if not student or not student_profile(student).get('notify') or not notification_config().is_file():
-        return None
-    try:
-        origin = read_json(DATA / 'mqtt-notify.json')['result_origin'].rstrip('/')
-        parsed = urlsplit(origin)
-        if parsed.scheme in ('http', 'https') and parsed.hostname and not (
-            parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment
-        ):
-            return origin
-    except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        pass
-    return None
-
-
 def notification_payload(student, job, result, origin):
     statuses = [question['status'] for question in result['questions']]
     correct = statuses.count('correct')
     total = correct + statuses.count('incorrect')
-    comment = ' '.join(result['summary'].split())
+    comment = notifications.short_comment(result['summary'])
     subject = workbook_subject(student)
     name = student_name(student)
     label = '국어 ' if subject == 'korean' else ''
     identifier = f'{name}/korean' if subject == 'korean' else name
     return {'id': f'{identifier}/{job["id"]}', 'title': f'{display_name(student)} · {label}{"복습" if job["parent"] else "문제집"} 채점 완료',
-            'correct': correct, 'total': total, 'comment': comment[:100] + ('…' if len(comment) > 100 else ''),
+            'correct': correct, 'total': total, 'comment': comment,
             'url': f'{origin}/result/{name}/{subject}#job/{job["id"]}'}
 
 
@@ -954,36 +1152,17 @@ def send_notification(student, job_id):
     with LOCK:
         job = read_json(path / 'job.json')
         state = job.get('notification', {})
-        origin = notification_origin(student)
+        origin = notifications.origin_for(DATA, student_name(student))
         if state.get('status') != 'pending' or not origin:
             return
         payload = notification_payload(student, job, read_json(path / 'result.json'), origin)
-    try:
-        subprocess.run(['mosquitto_pub', '-o', str(notification_config()), '-q', '1', '-t', f'elementary_tutor/{student_name(student)}/graded', '-s'],
-                       input=json.dumps(payload, ensure_ascii=False), text=True, capture_output=True, check=True, timeout=12)
-        status = 'sent'
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f'MQTT notification for {job_id}: {type(exc).__name__}', file=sys.stderr, flush=True)
-        status = 'pending' if state['attempts'] < 2 else 'error'
+    status = notifications.send(DATA, student_name(student), payload, state['attempts'])
     with LOCK:
         job = read_json(path / 'job.json')
         job['notification'] = {'status': status, 'attempts': state['attempts'] + 1}
         write_json(path / 'job.json', job)
     if status == 'pending':
-        retry = threading.Timer(30, NOTIFY_JOBS.put, args=((student, job_id),))
-        retry.daemon = True
-        retry.start()
-
-
-def notification_worker():
-    while True:
-        student, job_id = NOTIFY_JOBS.get()
-        try:
-            send_notification(student, job_id)
-        except Exception as exc:
-            print(f'Notification worker {job_id}: {type(exc).__name__}', file=sys.stderr, flush=True)
-        finally:
-            NOTIFY_JOBS.task_done()
+        notifications.enqueue(send_notification, student, job_id, delay=30)
 
 
 def landing_page(title, content, home, legacy_math=''):
@@ -1140,9 +1319,13 @@ class Handler(BaseHTTPRequestHandler):
                 path = job_path(url.removeprefix('/api/job/'), student)
                 job = read_json(path / 'job.json')
                 job['display_name'] = display_name(student)
+                if job['status'] in ('preparing', 'error'):
+                    job['photos_ready'] = job['status'] != 'preparing' and not has_staged_photo(
+                        path / name for name in job['photos'])
                 if job['status'] == 'done':
                     job['result'] = read_json(path / 'result.json')
-                    job['discussion_indices'] = discussion_indices(path)
+                    job['practice_refresh'] = practice_refresh_info(job['result'], job)
+                    job['discussion_indices'], job['language_notes'] = discussion_details(path)
                     for item in job['result']['practice']:
                         item.pop('answer', None)
                 job['review'] = next((item['id'] for item in jobs(student) if item['parent'] == job['id']), None)
@@ -1152,6 +1335,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not read_json(path / 'result.json')['practice']:
                     raise ValueError('복습 문제가 없습니다.')
                 return self.respond((path / 'practice.pdf').read_bytes(), 'application/pdf')
+            if url.startswith('/pdf-revised/'):
+                path = job_path(url.removeprefix('/pdf-revised/'), student)
+                return self.respond((path / 'practice-revised.pdf').read_bytes(), 'application/pdf')
             if url.startswith(('/photo/', '/thumb/')):
                 thumbnail = url.startswith('/thumb/')
                 job_id, name = url.split('/', 2)[2].rsplit('/', 1)
@@ -1172,7 +1358,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(*reading_daily.request_print(
                     reading_submission.DB, DATA / 'reading-print-token',
                     self.headers.get('X-Reading-Print-Token', ''),
-                    'http://192.168.0.4:8765', submit_pdf_to_printer,
+                    TUTOR_BASE_URL, submit_pdf_to_printer,
                 ))
             if settings := READING_MODEL_PATH.fullmatch(path):
                 return self.post_model_settings(settings[1], 'reading')
@@ -1198,6 +1384,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.post_model_settings(student_name(student), workbook_subject(student))
             if url.startswith('/api/discussion/'):
                 return self.post_discussion(student, url.removeprefix('/api/discussion/'))
+            if url.startswith('/api/refresh-practice/'):
+                queue_practice_refresh(student, url.removeprefix('/api/refresh-practice/'))
+                return self.json({'status': 'queued'}, 202)
             if url.startswith('/api/print/'):
                 job_id = url.removeprefix('/api/print/')
                 path = job_path(job_id, student)
@@ -1218,10 +1407,14 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     job = read_json(path / 'job.json')
                     if job['status'] == 'error':
-                        job['status'] = 'pending'
+                        preparing = has_staged_photo(path / name for name in job['photos'])
+                        job['status'] = 'preparing' if preparing else 'pending'
                         job.pop('error', None)
                         write_json(path / 'job.json', job)
-                        enqueue(student, job_id)
+                        if preparing:
+                            queue_workbook_upload(student, job_id)
+                        else:
+                            enqueue(student, job_id)
                 return self.json(job)
             if url != '/api/upload':
                 return self.json({'error': '잘못된 요청입니다.'}, 404)
@@ -1232,10 +1425,19 @@ class Handler(BaseHTTPRequestHandler):
             fields = form['photos'] if 'photos' in form else []
             if not isinstance(fields, list):
                 fields = [fields]
+            files = [field.file for field in fields if field.filename]
+            if not 1 <= len(files) <= MAX_PHOTOS:
+                raise ValueError(f'사진을 1~{MAX_PHOTOS}장 선택해 주세요.')
+            parent, rotations = recognize_practice(files, student, form.getfirst('parent', ''))
             with LOCK:
-                job = create_job([field.file for field in fields if field.filename], form.getfirst('parent', ''), student, form.getfirst('last_question', ''), form.getfirst('upload_id', ''))
-                if self.server.mode == 'codex' and job['status'] in ('pending', 'working'):
-                    enqueue(student, job['id'])
+                job = create_job(files, parent,
+                                 student, form.getfirst('last_question', ''), form.getfirst('upload_id', ''),
+                                 prepare_orientation=self.server.mode == 'codex', qr_rotations=rotations)
+                if self.server.mode == 'codex':
+                    if job['status'] == 'preparing':
+                        queue_workbook_upload(student, job['id'])
+                    elif job['status'] in ('pending', 'working'):
+                        enqueue(student, job['id'])
             self.json(job, 201)
         except (ValueError, TypeError) as exc:
             self.json({'error': str(exc)}, 400)
@@ -1269,8 +1471,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(fields, list):
                 fields = [fields]
             sheet_id = reading_submission.submit_photos(
-                reading_submission.DB, student, sheet_id, [field.file for field in fields if field.filename],
-                save_photo
+                reading_submission.DB, student, sheet_id, [field.file for field in fields if field.filename]
             )
         fragment = '#reading-passage' if action in ('final', 'copy') else ''
         return self.redirect(f'/{student}/reading/worksheet/{sheet_id}{fragment}')
@@ -1333,6 +1534,7 @@ class Handler(BaseHTTPRequestHandler):
                 turns.append({'id': turn_id, 'text': message.strip(), 'status': 'pending',
                               'speaker': 'parent' if scope in ('session', 'overall') else 'student'})
             path.with_suffix('.reply').unlink(missing_ok=True)
+            path.with_suffix('.review.json').unlink(missing_ok=True)
             write_json(path, turns)
             enqueue(student, job_id, scope)
         return self.json({'turns': turns}, 202)
@@ -1369,7 +1571,7 @@ def main():
         server = TutorHTTPServer((args.host, args.port), Handler)
         server.mode = args.mode
         threading.Thread(target=print_worker, daemon=True).start()
-        threading.Thread(target=notification_worker, daemon=True).start()
+        threading.Thread(target=notifications.worker, daemon=True).start()
         for student in workbook_students():
             for job in reversed(jobs(student)):
                 print_status = job.get('print', {}).get('status')
@@ -1378,8 +1580,15 @@ def main():
                 elif print_status == 'submitting':
                     job['print'] = {'status': 'unknown', 'error': '서버 재시작 전 출력 요청을 확인할 수 없어요. 프린터를 확인해 주세요.'}
                     write_json(job_path(job['id'], student) / 'job.json', job)
+                revision = job.get('practice_revision', {})
+                revised_status = revision.get('print', {}).get('status')
+                if job['status'] == 'done' and revised_status == 'pending':
+                    PRINT_JOBS.put((student, job['id'], True))
+                elif revised_status == 'submitting':
+                    revision['print'] = {'status': 'unknown', 'error': '프린터에서 갱신 학습지가 나왔는지 확인해 주세요.'}
+                    write_json(job_path(job['id'], student) / 'job.json', job)
                 if job['status'] == 'done' and job.get('notification', {}).get('status') == 'pending':
-                    NOTIFY_JOBS.put((student, job['id']))
+                    notifications.enqueue(send_notification, student, job['id'])
         if args.mode == 'codex':
             reading_submission.resume_submissions()
             reading_discussion.resume_discussions()
@@ -1389,13 +1598,18 @@ def main():
                 if overall and overall[-1]['status'] in ('pending', 'working'):
                     enqueue(student, None, 'overall')
                 for job in reversed(jobs(student)):
-                    if job['status'] in ('pending', 'working'):
+                    if job['status'] == 'preparing':
+                        queue_workbook_upload(student, job['id'])
+                    elif job['status'] in ('pending', 'working'):
                         enqueue(student, job['id'])
                     elif job['status'] == 'done':
                         for path in job_path(job['id'], student).glob('discussion-*.json'):
+                            scope = path.stem.removeprefix('discussion-')
+                            if not re.fullmatch(r'session|0|[1-9][0-9]{0,4}', scope):
+                                continue
                             turns = discussion_turns(path)
                             if turns and turns[-1]['status'] in ('pending', 'working'):
-                                enqueue(student, job['id'], path.stem.removeprefix('discussion-'))
+                                enqueue(student, job['id'], scope)
         print(f'Listening on http://{args.host}:{args.port} ({args.mode})', flush=True)
         server.serve_forever()
 

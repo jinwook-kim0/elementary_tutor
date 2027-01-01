@@ -26,11 +26,11 @@
 <template id="upload-template">
 <form id="upload-form">
   <div class="dropzone">
-    <input id="camera-photo" class="photo-picker" type="file" accept="image/*" capture="environment">
+    <input id="camera-photo" class="photo-picker" type="file" accept="image/*,image/heic,image/heif" capture="environment">
     <label for="camera-photo"><span class="camera" aria-hidden="true">▣</span><strong id="camera-label">문제집 사진 찍기</strong><span>한 장씩 찍어서 여러 장 모을 수 있어요</span></label>
   </div>
   <div class="album-picker">
-    <input id="photos" class="photo-picker" type="file" accept="image/*" multiple>
+    <input id="photos" class="photo-picker" type="file" accept="image/*,image/heic,image/heif" multiple>
     <label for="photos" class="secondary">앨범에서 사진 추가</label>
   </div>
   <div id="previews" class="previews"></div>

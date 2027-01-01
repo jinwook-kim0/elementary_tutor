@@ -16,7 +16,7 @@ def reading_model_settings(db, student):
     return model_settings(load_student_profile(db.parent, student), 'reading')
 
 
-def invoke_codex(prompt, session_path, schema, photos=(), *, settings=None):
+def invoke_codex(prompt, session_path, schema, photos=(), *, settings=None, timeout=300):
     settings = settings or model_settings({}, 'reading')
     previous_session = str(UUID(session_path.read_text().strip())) if session_path.exists() else None
     with tempfile.TemporaryDirectory(prefix='reading-codex-') as directory:
@@ -39,7 +39,7 @@ def invoke_codex(prompt, session_path, schema, photos=(), *, settings=None):
             command += ['--image', str(photo)]
         command.append('-')
         completed = subprocess.run(command, input=prompt, capture_output=True, text=True,
-                                   encoding='utf-8', cwd=ROOT, timeout=300)
+                                   encoding='utf-8', cwd=ROOT, timeout=timeout)
         thread = None
         error = ''
         for line in completed.stdout.splitlines():
