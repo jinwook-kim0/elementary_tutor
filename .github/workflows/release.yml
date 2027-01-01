@@ -1,25 +1,66 @@
 name: Publish Elementary Tutor v0.1.0
 
 on:
+  workflow_dispatch:
   push:
-    tags: ['v0.1.0']
+    branches: [main]
+    paths: [.github/workflows/release.yml]
 
 permissions:
   contents: write
 
+concurrency: publish-v0.1.0
+
 jobs:
   publish:
-    if: github.repository == 'jinwook-kim0/elementary_tutor' && github.event.created
+    # Retry the original tag once from main. Further retries are manual.
+    if: >-
+      github.repository == 'jinwook-kim0/elementary_tutor' &&
+      (github.event_name == 'workflow_dispatch' || github.event.before == 'cfd1114c9cbd959c6935d9975e1a428d4904ae05')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
+          ref: refs/tags/v0.1.0
+          fetch-depth: 0
           persist-credentials: false
-      - name: Publish the annotated tag and standalone guides
+      - name: Resume or create the release draft
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" readme.html community.html \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
-            --title 'Elementary Tutor v0.1.0 — 첫 공개 버전' --notes-from-tag
+          exec 2> >(sed 's/^/::error::/')
+          test "$(git rev-parse HEAD)" = cfd1114c9cbd959c6935d9975e1a428d4904ae05
+          git for-each-ref --format='%(contents)' refs/tags/v0.1.0 > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md"
+          api="repos/$GITHUB_REPOSITORY/releases"
+          gh api "$api" --jq '.[] | select(.tag_name=="v0.1.0")' > "$RUNNER_TEMP/release.json"
+          if [ ! -s "$RUNNER_TEMP/release.json" ]; then
+            gh api "$api" -X POST -f tag_name=v0.1.0 -F draft=true \
+              -f name='Elementary Tutor v0.1.0 — 첫 공개 버전' \
+              -F "body=@$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/release.json"
+          fi
+          jq -r 'select(.draft) | "id=\(.id)"' "$RUNNER_TEMP/release.json" >> "$GITHUB_OUTPUT"
+      - name: Add missing standalone HTML guides
+        if: steps.draft.outputs.id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: |
+          exec 2> >(sed 's/^/::error::/')
+          for file in readme.html community.html; do
+            if ! jq -e --arg f "$file" '.assets[] | select(.name==$f and .state=="uploaded")' "$RUNNER_TEMP/release.json" >/dev/null; then
+              gh api "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$file" \
+                -X POST -H 'Content-Type: text/html' --input "$file" --silent
+            fi
+          done
+      - name: Publish the stable release
+        if: steps.draft.outputs.id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: |
+          exec 2> >(sed 's/^/::error::/')
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -X PATCH \
+            -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
